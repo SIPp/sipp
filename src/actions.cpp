@@ -852,6 +852,16 @@ void CAction::setRTPStreamActInfo(const char *P_value)
         break;
     }
 
+    if (pattern_mode && (M_rtpstream_actinfo.pattern_id < 1 || M_rtpstream_actinfo.pattern_id > RTPPROBE_PATTERN_ID)) {
+        ERROR("rtp_stream pattern %d: must be 1 to %d", M_rtpstream_actinfo.pattern_id, RTPPROBE_PATTERN_ID);
+    }
+    /* the probe's magic, tag and stamp go in each payload */
+    if (pattern_mode && M_rtpstream_actinfo.pattern_id == RTPPROBE_PATTERN_ID &&
+        M_rtpstream_actinfo.bytes_per_packet < RTPPROBE_LEN) {
+        ERROR("rtp_stream pattern %d: payload type %d has %d bytes, needs at least %d", M_rtpstream_actinfo.pattern_id,
+              M_rtpstream_actinfo.payload_type, M_rtpstream_actinfo.bytes_per_packet, RTPPROBE_LEN);
+    }
+
     if (rtpstream_cache_file(
             M_rtpstream_actinfo.filename,
             pattern_mode /* 0: FILE - 1: PATTERN */,

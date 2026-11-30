@@ -93,7 +93,7 @@ template<class T> using my_unique_ptr = std::unique_ptr<T, free_delete>;
 #define PATTERN4        0xDD
 #define PATTERN5        0xEE
 #define PATTERN6        0xFF
-#define NUMPATTERNS     6
+#define NUMPATTERNS 7 /* 7: the RTT probe, 0xAA filled */
 
 struct rtp_header_t
 {
@@ -577,6 +577,10 @@ taskentry_t::~taskentry_t()
 
     delete audio_echo;
     delete video_echo;
+    for (int video = 0; video < 2; video++) {
+        delete probe[video];
+        delete echo_probe[video];
+    }
     delete audio_srtp;
     delete video_srtp;
 #ifdef PCAPPLAY
@@ -607,7 +611,13 @@ static void rtpstream_check_verdict(taskentry_t* taskinfo, bool video, unsigned 
     unsigned long& packets = video ? taskinfo->video_check_packets : taskinfo->audio_check_packets;
     unsigned long& failures = video ? taskinfo->video_check_failures : taskinfo->audio_check_failures;
     DebugFile const& debugfile = video ? debugvfile : debugafile;
+    unsigned long &echoes = taskinfo->probe_echoes[video];
 
+    /* a probe fails by the packets whose echo did not come back */
+    if ((video ? taskinfo->video_pattern_id : taskinfo->audio_pattern_id) == RTPPROBE_PATTERN_ID) {
+        failures = packets > echoes ? packets - echoes : 0;
+    }
+    echoes = 0;
     if (packets > 0)
     {
         debugfile.printHex("----RTP CHECK VERDICT----", "", 0, failures, packets);
@@ -636,6 +646,43 @@ static unsigned long long rtpstream_grid_timestamp(unsigned long timenow_ms, int
                                                    int ticks_per_ms)
 {
     return (unsigned long long) rtpstream_grid_ms(timenow_ms, ms_per_packet) * ticks_per_ms;
+}
+
+/* A pattern starts: if it is 7, the call's probe of the media, whose
+ * totals go on over its probe streams */
+static void rtpstream_start_probe(taskentry_t *taskinfo, bool video)
+{
+    if ((video ? taskinfo->video_pattern_id : taskinfo->audio_pattern_id) != RTPPROBE_PATTERN_ID) {
+        return;
+    }
+    uint64_t tag = rtpprobe_tag(taskinfo->call_number, video);
+    if (taskinfo->probe[video]) {
+        taskinfo->probe[video]->set_tag(tag);
+    } else {
+        taskinfo->probe[video] = new rtpprobe_check_t(tag, rtpprobe_interval_ms());
+    }
+}
+
+/* The call ended: the rows of its probes, and of the tags its echo
+ * carried */
+static void rtpstream_end_probes(taskentry_t *taskinfo)
+{
+    unsigned long long now_ms = getmilliseconds();
+    for (int video = 0; video < 2; video++) {
+        if (taskinfo->probe[video]) {
+            taskinfo->probe[video]->finish(taskinfo->call_number, video, now_ms);
+            delete taskinfo->probe[video];
+            taskinfo->probe[video] = nullptr;
+        }
+    }
+    std::lock_guard lock(taskinfo->mutex);
+    for (int video = 0; video < 2; video++) {
+        if (taskinfo->echo_probe[video]) {
+            taskinfo->echo_probe[video]->finish(video, now_ms);
+            delete taskinfo->echo_probe[video];
+            taskinfo->echo_probe[video] = nullptr;
+        }
+    }
 }
 
 /* code checked */
@@ -750,6 +797,7 @@ static void rtpstream_process_task_flags(taskentry_t* taskinfo, unsigned long* r
         taskinfo->audio_file_bytes_left = taskinfo->new_audio_file_size;
         taskinfo->audio_payload_type = taskinfo->new_audio_payload_type;
         taskinfo->audio_seq_check = taskinfo->audio_seq_out;
+        rtpstream_start_probe(taskinfo, false);
 
         taskinfo->audio_ms_per_packet = taskinfo->new_audio_ms_per_packet;
         taskinfo->audio_bytes_per_packet = taskinfo->new_audio_bytes_per_packet;
@@ -772,6 +820,7 @@ static void rtpstream_process_task_flags(taskentry_t* taskinfo, unsigned long* r
         taskinfo->video_file_num_bytes = taskinfo->new_video_file_size;
         taskinfo->video_file_bytes_left = taskinfo->new_video_file_size;
         taskinfo->video_payload_type = taskinfo->new_video_payload_type;
+        rtpstream_start_probe(taskinfo, true);
 
         taskinfo->video_ms_per_packet = taskinfo->new_video_ms_per_packet;
         taskinfo->video_bytes_per_packet = taskinfo->new_video_bytes_per_packet;
@@ -923,6 +972,45 @@ private:
 #endif
 };
 
+/* The probe of a call's audio or video when pattern 7 plays, or nullptr */
+static rtpprobe_check_t *rtpstream_probing(const taskentry_t *taskinfo, bool video)
+{
+    int id = video ? taskinfo->video_pattern_id : taskinfo->audio_pattern_id;
+    int loops = video ? taskinfo->video_loop_count : taskinfo->audio_loop_count;
+    return id == RTPPROBE_PATTERN_ID && loops ? taskinfo->probe[video] : nullptr;
+}
+
+/* A packet that came back to a call's audio or video probe, of up to
+ * srtp_len bytes with SRTP: its round trip, if it is the echo of one */
+static void rtpstream_probe_echo(taskentry_t *taskinfo, bool video, const unsigned char *packet, size_t len,
+                                 SrtpStream *rx, size_t srtp_len)
+{
+    static thread_local std::vector<unsigned char> srtp_in, header, payload, plain;
+    uint32_t recv_us = (uint32_t)getmicroseconds();
+    const unsigned char *data = packet;
+    if (rx) {
+        if (len < sizeof(rtp_header_t)) {
+            return;
+        }
+        srtp_in.assign(srtp_len, 0);
+        memcpy(srtp_in.data(), packet, std::min(len, srtp_len));
+        header.clear();
+        payload.clear();
+        if (rx->processIncomingPacket(ntohs(((rtp_header_t *)srtp_in.data())->seq), srtp_in, header, payload)) {
+            return;
+        }
+        plain.assign(header.begin(), header.end());
+        plain.insert(plain.end(), payload.begin(), payload.end());
+        data = plain.data();
+        len = plain.size();
+    }
+    long offset = rtpprobe_payload_offset(data, len);
+    if (offset >= 0 && taskinfo->probe[video]->observe(data + offset, len - offset, recv_us, getmilliseconds(),
+                                                       taskinfo->call_number, video)) {
+        taskinfo->probe_echoes[video]++;
+    }
+}
+
 /**** todo - check code ****/
 static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                                            unsigned long  timenow_ms,
@@ -1030,6 +1118,12 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                 rtpstream_copy_loop(udp_send_audio.data() + sizeof(rtp_header_t), taskinfo->audio_bytes_per_packet,
                                     taskinfo->audio_file_bytes_start, taskinfo->audio_file_num_bytes,
                                     taskinfo->audio_file_num_bytes - taskinfo->audio_file_bytes_left);
+                /* an RTT probe is stamped just before it goes */
+                rtpprobe_check_t *probe = rtpstream_probing(taskinfo, false);
+                if (probe) {
+                    rtpprobe_write((unsigned char *)udp_send_audio.data() + sizeof(rtp_header_t), probe->tag,
+                                   probe->next_stamp((uint32_t)getmicroseconds()));
+                }
 
                 std::lock_guard lock(taskinfo->mutex);
                 SrtpStream *tx = taskinfo->audio_srtp && taskinfo->audio_srtp->tx.getCryptoTag() != 0
@@ -1092,6 +1186,12 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                     {
                         taskinfo->audio_check_packets++; // the pattern packets the RTP check checks
                     }
+                    if (probe) {
+                        /* close its window on the send clock, even when
+                         * nothing comes back */
+                        probe->tick(getmilliseconds(), taskinfo->call_number, false);
+                        probe->sent++;
+                    }
 
                     debugafile.printHexUS("SIPP SUCCESS SEND LOG: ", audio_out.data(), audio_out.size(), rc, rtpstream_apckts);
 
@@ -1141,10 +1241,15 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                         rtpstream_abytes_in.fetch_add(rc, std::memory_order_relaxed);
                         rtpstream_count_received(taskinfo, false, packet, rc);
                         debugafile.printHexUS("SIPP SUCCESS RECV LOG: ", audio_in.data(), audio_in.size(), rc, rtpstream_apckts);
+                        if (probe) {
+                            rtpstream_probe_echo(taskinfo, false, packet, rc, rx, audio_in_size);
+                        }
                     }
 
-                    if (audio_echo)
-                    {
+                    if (probe) {
+                        /* its echoes are counted as they come, not compared */
+                        *comparison_acheck = 0;
+                    } else if (audio_echo) {
                         if (rx)
                         {
                             // DECRYPT
@@ -1217,16 +1322,12 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                             debugafile.printHex("COMPARISON FAILED", "", 0, taskinfo->audio_comparison_errors, rtpstream_apckts);
                             *comparison_acheck = 1;
                         }
-                    }
-                    else if (taskinfo->audio_pattern_id < 1 ||
-                             taskinfo->audio_seq_echoed == (unsigned short) (taskinfo->audio_seq_out - 1))
-                    {
+                    } else if (taskinfo->audio_pattern_id < 1 ||
+                               taskinfo->audio_seq_echoed == (unsigned short)(taskinfo->audio_seq_out - 1)) {
                         /* no pattern to check, or the echo of the previous
                          * packet came in already: this one's is on its way */
                         *comparison_acheck = 0;
-                    }
-                    else
-                    {
+                    } else {
                         taskinfo->audio_comparison_errors++;
                         debugafile.printHex("NODATA", "", 0, taskinfo->audio_comparison_errors, rtpstream_apckts);
                         *comparison_acheck = 1;
@@ -1323,6 +1424,12 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                 rtpstream_copy_loop(udp_send_video.data() + sizeof(rtp_header_t), taskinfo->video_bytes_per_packet,
                                     taskinfo->video_file_bytes_start, taskinfo->video_file_num_bytes,
                                     taskinfo->video_file_num_bytes - taskinfo->video_file_bytes_left);
+                /* an RTT probe is stamped just before it goes */
+                rtpprobe_check_t *probe = rtpstream_probing(taskinfo, true);
+                if (probe) {
+                    rtpprobe_write((unsigned char *)udp_send_video.data() + sizeof(rtp_header_t), probe->tag,
+                                   probe->next_stamp((uint32_t)getmicroseconds()));
+                }
 
                 std::lock_guard lock(taskinfo->mutex);
                 SrtpStream *tx = taskinfo->video_srtp && taskinfo->video_srtp->tx.getCryptoTag() != 0
@@ -1382,6 +1489,12 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                     rtpstream_vbytes_out.fetch_add(taskinfo->video_bytes_per_packet + sizeof(rtp_header_t), std::memory_order_relaxed);
                     rtpstream_vpckts.fetch_add(1, std::memory_order_relaxed); // GLOBAL RTP packet counter
                     taskinfo->video_check_packets++; // the packets the RTP check checks
+                    if (probe) {
+                        /* close its window on the send clock, even when
+                         * nothing comes back */
+                        probe->tick(getmilliseconds(), taskinfo->call_number, true);
+                        probe->sent++;
+                    }
 
                     debugvfile.printHexUS("SIPP SUCCESS SEND LOG: ", video_out.data(), video_out.size(), rc, rtpstream_vpckts);
 
@@ -1409,10 +1522,15 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                         rtpstream_vbytes_in.fetch_add(rc, std::memory_order_relaxed);
                         rtpstream_count_received(taskinfo, true, packet, rc);
                         debugvfile.printHexUS("SIPP SUCCESS RECV LOG: ", video_in.data(), video_in.size(), rc, rtpstream_vpckts);
+                        if (probe) {
+                            rtpstream_probe_echo(taskinfo, true, packet, rc, rx, video_in_size);
+                        }
                     }
 
-                    if (video_echo)
-                    {
+                    if (probe) {
+                        /* its echoes are counted as they come, not compared */
+                        *comparison_vcheck = 0;
+                    } else if (video_echo) {
 
                         if (rx)
                         {
@@ -1488,9 +1606,7 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                             debugvfile.printHex("COMPARISON FAILED", "", 0, taskinfo->video_comparison_errors, rtpstream_vpckts);
                             *comparison_vcheck = 1;
                         }
-                    }
-                    else
-                    {
+                    } else {
                         taskinfo->video_comparison_errors++;
                         debugvfile.printHex("NODATA", "", 0, taskinfo->video_comparison_errors, rtpstream_vpckts);
                         *comparison_vcheck = 1;
@@ -1697,6 +1813,10 @@ static bool rtpstream_echotask(taskentry_t* taskinfo, bool video, rtpecho_buffer
         {
             memcpy(msg.data(), packet_in.data(), nr);
         }
+        if (taskinfo->echo_probe[video]) {
+            /* -trace_probe_tags: the tag the sender stamped, for pairing */
+            taskinfo->echo_probe[video]->observe(msg.data(), plain_len);
+        }
 
         if (tx)
         {
@@ -1778,6 +1898,31 @@ static bool rtpstream_listentask(taskentry_t* taskinfo, bool video, rtpecho_buff
         rtpstream_count_received(taskinfo, video, buffers.packet_in.data(), nr);
     }
     return nr >= 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNREFUSED;
+}
+
+/* Read the echoes of a call's audio or video probe as they come, and not
+ * only after its next packet, which made each round trip a packet time
+ * long; false if there is nothing more to watch on it */
+static bool rtpstream_probetask(taskentry_t *taskinfo, bool video, rtpecho_buffers_t &buffers)
+{
+    std::lock_guard lock(taskinfo->mutex);
+    int sock = video ? taskinfo->video_rtp_socket : taskinfo->audio_rtp_socket;
+    if (sock == -1 || !rtpstream_probing(taskinfo, video)) {
+        return false;
+    }
+    rtpsrtp_t *srtp = video ? taskinfo->video_srtp : taskinfo->audio_srtp;
+    SrtpStream *rx = srtp && srtp->rx.getCryptoTag() != 0 ? &srtp->rx : nullptr;
+    size_t srtp_len = sizeof(rtp_header_t) +
+                      (video ? taskinfo->video_bytes_per_packet : taskinfo->audio_bytes_per_packet) +
+                      (rx ? rtpstream_tag_len(rx) : 0);
+    buffers.packet_in.resize(buffers.msg.size());
+    ssize_t nr;
+    while ((nr = recv(sock, buffers.packet_in.data(), buffers.packet_in.size(), MSG_DONTWAIT)) >= 0) {
+        (video ? rtpstream_vbytes_in : rtpstream_abytes_in).fetch_add(nr, std::memory_order_relaxed);
+        rtpstream_count_received(taskinfo, video, buffers.packet_in.data(), nr);
+        rtpstream_probe_echo(taskinfo, video, buffers.packet_in.data(), nr, rx, srtp_len);
+    }
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNREFUSED;
 }
 
 #ifdef PCAPPLAY
@@ -1869,6 +2014,7 @@ static void* rtpstream_playback_thread(void* params)
                     /* the call ended: the verdict of its RTP check */
                     rtpstream_check_verdict(taskinfo, false, &rtpresult);
                     rtpstream_check_verdict(taskinfo, true, &rtpresult);
+                    rtpstream_end_probes(taskinfo);
                     rtpstream_watch_echo(threaddata, taskinfo, false, -1);
                     rtpstream_watch_echo(threaddata, taskinfo, true, -1);
                     delete taskinfo;
@@ -1916,11 +2062,13 @@ static void* rtpstream_playback_thread(void* params)
             {
                 std::lock_guard lock(taskinfo->mutex);
                 rtpstream_watch_echo(threaddata, taskinfo, false,
-                                     taskinfo->audio_srtp_echo_active || rtpstream_listens(taskinfo, false)
+                                     taskinfo->audio_srtp_echo_active || rtpstream_listens(taskinfo, false) ||
+                                             rtpstream_probing(taskinfo, false)
                                          ? taskinfo->audio_rtp_socket.load()
                                          : -1);
                 rtpstream_watch_echo(threaddata, taskinfo, true,
-                                     taskinfo->video_srtp_echo_active || rtpstream_listens(taskinfo, true)
+                                     taskinfo->video_srtp_echo_active || rtpstream_listens(taskinfo, true) ||
+                                             rtpstream_probing(taskinfo, true)
                                          ? taskinfo->video_rtp_socket.load()
                                          : -1);
             }
@@ -1948,10 +2096,9 @@ static void* rtpstream_playback_thread(void* params)
                     if (!echo_task)
                     {
                         woken = true;
-                    }
-                    else if (!rtpstream_echotask(echo_task, video, echo_buffers) &&
-                             !rtpstream_listentask(echo_task, video, echo_buffers))
-                    {
+                    } else if (!rtpstream_echotask(echo_task, video, echo_buffers) &&
+                               !rtpstream_listentask(echo_task, video, echo_buffers) &&
+                               !rtpstream_probetask(echo_task, video, echo_buffers)) {
                         /* nothing more to watch on it, until the next pass */
                         rtpstream_watch_echo(threaddata, echo_task, video, -1);
                     }
@@ -1992,6 +2139,7 @@ static void* rtpstream_playback_thread(void* params)
         taskinfo = threaddata->tasklist[taskindex];
         rtpstream_check_verdict(taskinfo, false, &rtpresult);
         rtpstream_check_verdict(taskinfo, true, &rtpresult);
+        rtpstream_end_probes(taskinfo);
     }
 
     /* Free the tasks of the calls that ended, and leave the others to
@@ -2254,6 +2402,7 @@ static taskentry_t* rtpstream_task(rtpstream_callinfo_t* callinfo)
     /* rtp stream members */
     taskinfo->audio_ssrc_id = callinfo->audio_ssrc_id;
     taskinfo->video_ssrc_id = callinfo->video_ssrc_id;
+    taskinfo->call_number = callinfo->call_number;
     /* no echo yet: not even of the packet before the first (seq 0) */
     taskinfo->audio_seq_echoed = (unsigned short) (taskinfo->audio_seq_out - 2);
 
@@ -2470,28 +2619,17 @@ int rtpstream_cache_file(char* filename,
             return -1;
         }
 
-        if (id == 1)
-        {
+        if (id == 1 || id == RTPPROBE_PATTERN_ID) {
             memset(cached_patterns[num_cached_patterns].bytes, PATTERN1, bytes_per_packet);
-        }
-        else if (id == 2)
-        {
+        } else if (id == 2) {
             memset(cached_patterns[num_cached_patterns].bytes, PATTERN2, bytes_per_packet);
-        }
-        else if (id == 3)
-        {
+        } else if (id == 3) {
             memset(cached_patterns[num_cached_patterns].bytes, PATTERN3, bytes_per_packet);
-        }
-        else if (id == 4)
-        {
+        } else if (id == 4) {
             memset(cached_patterns[num_cached_patterns].bytes, PATTERN4, bytes_per_packet);
-        }
-        else if (id == 5)
-        {
+        } else if (id == 5) {
             memset(cached_patterns[num_cached_patterns].bytes, PATTERN5, bytes_per_packet);
-        }
-        else if (id == 6)
-        {
+        } else if (id == 6) {
             memset(cached_patterns[num_cached_patterns].bytes, PATTERN6, bytes_per_packet);
         }
 
@@ -3280,11 +3418,18 @@ static void rtpecho_context(std::unique_ptr<SrtpStream> &context, const JLSRTP &
 
 /* Start or update the echo of a call's audio or video, which the call's
  * playback thread does, with the call's UAS SRTP contexts. */
-static void rtpstream_rtpecho_set(taskentry_t* taskinfo, bool video, bool start,
-                                  const JLSRTP& rxUAS, const JLSRTP& txUAS)
+static void rtpstream_rtpecho_set(taskentry_t *taskinfo, bool video, bool start, const JLSRTP &rxUAS,
+                                  const JLSRTP &txUAS, const char *call_id)
 {
     {
         std::lock_guard lock(taskinfo->mutex);
+        /* -trace_probe_tags: the call it echoes, for its row; an update
+         * keeps the counts of the running echo */
+        rtpprobe_echo_t *&record = taskinfo->echo_probe[video];
+        if (dumpProbeTags && call_id && (!record || record->call_id != call_id)) {
+            delete record;
+            record = new rtpprobe_echo_t(taskinfo->call_number, call_id);
+        }
         rtpecho_t *&echo = video ? taskinfo->video_echo : taskinfo->audio_echo;
         if (!echo) {
             echo = new rtpecho_t;
@@ -3331,7 +3476,7 @@ int rtpstream_rtpecho_startaudio(rtpstream_callinfo_t* callinfo, const JLSRTP& r
 
     debugrefileaudio.printf("rtpstream_rtpecho_startaudio reached...\n");
 
-    rtpstream_rtpecho_set(taskinfo, false, true, rxUASAudio, txUASAudio);
+    rtpstream_rtpecho_set(taskinfo, false, true, rxUASAudio, txUASAudio, callinfo->call_id);
 
     return 0;
 }
@@ -3345,7 +3490,7 @@ int rtpstream_rtpecho_updateaudio(rtpstream_callinfo_t* callinfo, const JLSRTP& 
 
     debugrefileaudio.printf("rtpstream_rtpecho_updateaudio reached...\n");
 
-    rtpstream_rtpecho_set(taskinfo, false, false, rxUASAudio, txUASAudio);
+    rtpstream_rtpecho_set(taskinfo, false, false, rxUASAudio, txUASAudio, callinfo->call_id);
 
     return 0;
 }
@@ -3375,7 +3520,7 @@ int rtpstream_rtpecho_startvideo(rtpstream_callinfo_t* callinfo, const JLSRTP& r
 
     debugrefilevideo.printf("rtpstream_rtpecho_startvideo reached...\n");
 
-    rtpstream_rtpecho_set(taskinfo, true, true, rxUASVideo, txUASVideo);
+    rtpstream_rtpecho_set(taskinfo, true, true, rxUASVideo, txUASVideo, callinfo->call_id);
 
     return 0;
 }
@@ -3389,7 +3534,7 @@ int rtpstream_rtpecho_updatevideo(rtpstream_callinfo_t* callinfo, const JLSRTP& 
 
     debugrefilevideo.printf("rtpstream_rtpecho_updatevideo reached...\n");
 
-    rtpstream_rtpecho_set(taskinfo, true, false, rxUASVideo, txUASVideo);
+    rtpstream_rtpecho_set(taskinfo, true, false, rxUASVideo, txUASVideo, callinfo->call_id);
 
     return 0;
 }

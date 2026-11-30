@@ -1382,6 +1382,7 @@ void call::init(scenario *call_scenario, SIPpSocket *socket, struct sockaddr_sto
          * media port. An <init> is not a call of the scenario either: the
          * first call is number 1 all the same. */
         number = isInitCall ? 0 : next_number++;
+        rtpstream_callinfo.call_number = number;
 
         if (use_tdmmap) {
             tdm_map_number = get_tdm_map_number();
@@ -3934,6 +3935,19 @@ void call::setDialogCallId(int dialog, std::string_view call_id)
     listen(d.call_id.c_str());
 }
 
+/* The Call-ID of the current dialog as it is known, else the call's: what
+ * an echo's -trace_probe_tags row names, nullptr without the flag */
+const char *call::probeCallId()
+{
+    if (!dumpProbeTags) {
+        return nullptr;
+    }
+    if (dialogs && dialogs->current != 1 && dialogKnown(dialogs->current)) {
+        return dialogs->dialogs[dialogs->current].call_id.c_str();
+    }
+    return id;
+}
+
 const char *call::dialogCallId()
 {
     if (dialogs->current == 1) {
@@ -5513,12 +5527,14 @@ call::T_ActionResult call::executeAction(const char* msg, message* curmsg)
             rtpstream_playvpattern(&rtpstream_callinfo, currentAction->getRTPStreamActInfo(),
                                    _srtpVideo.tx(client).forPlayback(), _srtpVideo.rx(client).forPlayback());
         } else if (currentAction->getActionType() == CAction::E_AT_RTP_STREAM_RTPECHO_STARTAUDIO) {
+            rtpstream_callinfo.call_id = probeCallId();
             startUASSrtp(false, currentAction->getRTPEchoActInfo()->bytes_per_packet);
 
             logSrtpInfo("call::executeAction() [STARTAUDIO]:  rtpstream_rtpecho_startaudio\n");
             rtpstream_rtpecho_startaudio(&rtpstream_callinfo, _srtpAudio.rxUAS.forPlayback(),
                                          _srtpAudio.txUAS.forPlayback());
         } else if (currentAction->getActionType() == CAction::E_AT_RTP_STREAM_RTPECHO_UPDATEAUDIO) {
+            rtpstream_callinfo.call_id = probeCallId();
             startUASSrtp(false, currentAction->getRTPEchoActInfo()->bytes_per_packet);
 
             logSrtpInfo("call::executeAction() [UPDATEAUDIO]:  rtpstream_rtpecho_updateaudio\n");
@@ -5533,12 +5549,14 @@ call::T_ActionResult call::executeAction(const char* msg, message* curmsg)
                 return call::E_AR_RTPECHO_ERROR;
             }
         } else if (currentAction->getActionType() == CAction::E_AT_RTP_STREAM_RTPECHO_STARTVIDEO) {
+            rtpstream_callinfo.call_id = probeCallId();
             startUASSrtp(true, currentAction->getRTPEchoActInfo()->bytes_per_packet);
 
             logSrtpInfo("call::executeAction() [STARTVIDEO]:  rtpstream_rtpecho_startvideo\n");
             rtpstream_rtpecho_startvideo(&rtpstream_callinfo, _srtpVideo.rxUAS.forPlayback(),
                                          _srtpVideo.txUAS.forPlayback());
         } else if (currentAction->getActionType() == CAction::E_AT_RTP_STREAM_RTPECHO_UPDATEVIDEO) {
+            rtpstream_callinfo.call_id = probeCallId();
             startUASSrtp(true, currentAction->getRTPEchoActInfo()->bytes_per_packet);
 
             logSrtpInfo("call::executeAction() [UPDATEVIDEO]:  rtpstream_rtpecho_updatevideo\n");

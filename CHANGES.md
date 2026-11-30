@@ -21,7 +21,7 @@ marked **Breaking**.
   3550-style on successive RTT samples) and the stream's probe tag.
   `-trace_probe_tags` (`-probe_tags_file`) makes the echoing side log
   the tag it received with its Call-ID, so the sender's tag-to-call
-  column pairs the two legs without a packet capture (Rust port only)
+  column pairs the two legs without a packet capture
 
 ### Changed
 

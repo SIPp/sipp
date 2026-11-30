@@ -1,0 +1,53 @@
+#!/bin/sh
+# This regression test is a part of SIPp.
+# An RTT probe (apattern 7) against a UAS that echoes it: the UAC writes a
+# row per 250 ms window and the call's total, the windows add up to the
+# total, the UAS writes the probe tag it echoed, which is the UAC's, and
+# the UAC prints the run's summary.
+. "`dirname "$0"`/../functions"; init
+
+rm -f rtt.csv tags.csv uac.out
+sippbg -sf uas.xml -i 127.0.0.1 -p 25640 -m 1 \
+    -min_rtp_port 29800 -max_rtp_port 29899 -timeout 10 \
+    -trace_probe_tags -probe_tags_file tags.csv
+sippfg -sf uac.xml -i 127.0.0.1 -p 25641 -m 1 \
+    -min_rtp_port 29900 -max_rtp_port 29999 \
+    -trace_rtp_rtt -rtp_rtt_file rtt.csv \
+    127.0.0.1:25640 -timeout 10 -timeout_error >uac.out 2>&1
+status=$?
+wait
+
+result=`awk -F';' '
+    FNR == 1 {
+        if (FILENAME == "rtt.csv" && $0 != "date_ms;call;stream;window_ms;sent;matched;min_ms;avg_ms;p95_ms;max_ms;jitter_ms;duplicates;late;missing;tag")
+            bad = "rtt.csv header: " $0
+        if (FILENAME == "tags.csv" && $0 != "date_ms;call;stream;tag;packets;call_id")
+            bad = "tags.csv header: " $0
+        next
+    }
+    FILENAME == "rtt.csv" && $4 == 0 { totals++; sent = $5; matched = $6; dups = $12; late = $13; avg = $8; tag = $15; next }
+    FILENAME == "rtt.csv" { windows++; wsent += $5; wmatched += $6; if (wtag == "") wtag = $15; else if ($15 != wtag) bad = "window tags differ" }
+    FILENAME == "tags.csv" { echoed = $4; packets = $5 }
+    END {
+        if (bad) print bad
+        else if (totals != 1) print totals + 0 " total rows"
+        else if (sent == 0 || matched < sent * 9 / 10) print "matched " matched " of " sent
+        else if (dups != 0 || late != 0) print dups " duplicates, " late " late"
+        else if (avg >= 50) print "average round trip " avg " ms"
+        else if (windows < 2) print windows + 0 " window rows"
+        else if (wsent != sent || wmatched != matched) print "windows " wsent "/" wmatched ", total " sent "/" matched
+        else if (wtag != tag) print "window tag " wtag ", total " tag
+        else if (echoed != tag || packets == 0) print "echoed tag " echoed " (" packets " packets), sent " tag
+        else print "ok"
+    }' rtt.csv tags.csv 2>&1`
+
+if test $status -ne 0; then
+    fail "UAC exited $status"
+elif test "$result" != ok; then
+    fail "$result"
+elif ! grep -q '^RTP RTT probe: 1 probe streams, ' uac.out; then
+    fail "no summary"
+else
+    rm -f rtt.csv tags.csv uac.out
+    ok
+fi

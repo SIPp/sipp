@@ -27,6 +27,8 @@
 #include <vector>
 #include <sys/socket.h>
 
+#include "rtpprobe.hpp"
+
 #ifdef PCAPPLAY
 #include "send_packets.h"
 
@@ -196,6 +198,17 @@ struct taskentry_t
     /* what came in, audio and video, under the mutex */
     rtpstream_received_t received[2];
 
+    /* the call's number, for its probe tags and rows */
+    unsigned long call_number;
+    /* apattern/vpattern 7: the RTT probe of the audio and video, over all
+     * their probe streams, and the distinct echoes of the pattern playing,
+     * for its verdict; the playback thread's */
+    rtpprobe_check_t *probe[2] = {nullptr, nullptr};
+    unsigned long probe_echoes[2];
+    /* -trace_probe_tags: the tag the echo of the audio and video carried,
+     * under the mutex */
+    rtpprobe_echo_t *echo_probe[2] = {nullptr, nullptr};
+
 #ifdef PCAPPLAY
     /* the pcap plays of the call, one per stream, under the mutex, from
      * the first one on; a play with no pcap is not playing */
@@ -213,6 +226,10 @@ struct rtpstream_callinfo_t
     int remote_videoport;
     unsigned int audio_ssrc_id;
     unsigned int video_ssrc_id;
+    /* the call's number, and with -trace_probe_tags the Call-ID of its
+     * current dialog, for an echo's probe tag row */
+    unsigned long call_number;
+    const char *call_id;
     /* the remote media of the last rtpstream_set_remote() with an IP
      * before there was a task, for the task, and whether a later one
      * had no IP */

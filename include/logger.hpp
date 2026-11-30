@@ -28,6 +28,13 @@ MAYBE_EXTERN bool   useLogf             DEFVAL(0);
 //MAYBE_EXTERN bool   useTimeoutf        DEFVAL(0);
 MAYBE_EXTERN bool   dumpInFile          DEFVAL(0);
 MAYBE_EXTERN bool   dumpInRtt           DEFVAL(0);
+/* -trace_rtp_rtt and -trace_probe_tags, their files, and -rtp_rtt_interval
+ * (LONG_MIN: not given) */
+MAYBE_EXTERN bool dumpRtpRtt DEFVAL(0);
+MAYBE_EXTERN char *rtp_rtt_file DEFVAL(nullptr);
+MAYBE_EXTERN long rtp_rtt_interval DEFVAL(LONG_MIN);
+MAYBE_EXTERN bool dumpProbeTags DEFVAL(0);
+MAYBE_EXTERN char *probe_tags_file DEFVAL(nullptr);
 MAYBE_EXTERN bool   useCountf           DEFVAL(0);
 MAYBE_EXTERN const char *slave_cfg_file;
 

@@ -431,6 +431,7 @@ protected:
     int dialogOf(const char *msg);
     bool dialogKnown(int dialog);
     void setDialogCallId(int dialog, std::string_view call_id);
+    const char *probeCallId();
     const char *dialogCallId();
     std::vector<std::string> dialogIds();
     /* The dialog a request of a Call-ID no call has starts here, 0 if

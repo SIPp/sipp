@@ -378,6 +378,7 @@ void stop_oversized_traces()
     close_trace(&message_lfi);
     close_trace(&log_lfi);
     dumpInRtt = 0;
+    rtpprobe_stop_traces();
     dumpInFile = 0;
     print_all_responses = 0;
     close_trace(&error_lfi);

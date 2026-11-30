@@ -35,7 +35,7 @@ checking. This is not detailed in the RST docs, but in a separate PDF,
 unfortunately. See:
 :download:`rtpcheck_xml_syntax_reference.pdf <rtpcheck_xml_syntax_reference.pdf>`
 
-The Rust port adds an RTT probe as pattern 7: every 0xAA-filled packet
+Pattern 7 is an RTT probe: every 0xAA-filled packet
 carries a magic byte, a 64-bit per-call tag and a microsecond send stamp, which
 an echoing peer (a UAS ``rtp_echo`` or an SBC media loop) returns
 verbatim. The sender times the round trip and reports duplicates,
@@ -52,8 +52,7 @@ reported as the bucket's upper bound (within 6.25%).
 ``-trace_probe_tags`` (``-probe_tags_file``) writes, on the echoing
 side, one row per call and media with the probe tag it received, the echoed packet
 count and the call's Call-ID, so the sender's ``tag -> call`` column
-pairs the two legs without a capture. The C++ SIPp does not have this
-yet.
+pairs the two legs without a capture.
 
 
 PCAP Play

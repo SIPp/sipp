@@ -823,6 +823,11 @@ struct sipp_option options_table[] = {
     {"trace_rtt", "Allow tracing of all response times in <scenario file name>_<pid>_rtt.csv.", SIPP_OPTION_SETFLAG, &dumpInRtt, 1},
     {"rtt_freq", "freq is mandatory. Dump response times every freq calls in the log file defined by -trace_rtt. Default value is 200.",
      SIPP_OPTION_LONG, &report_freq_dumpRtt, 1},
+    {"trace_rtp_rtt", "Trace the round-trip times of apattern/vpattern 7 probes in <scenario file name>_<pid>_rtp_rtt.csv: one row per probe stream, and one per -rtp_rtt_interval window.", SIPP_OPTION_SETFLAG, &dumpRtpRtt, 1},
+    {"rtp_rtt_file", "Set the name of the RTP round-trip time file (-trace_rtp_rtt).", SIPP_OPTION_STRING, &rtp_rtt_file, 1},
+    {"rtp_rtt_interval", "With -trace_rtp_rtt, write a call's round trips every this many ms (default 250; 0 writes only the call total).", SIPP_OPTION_LONG, &rtp_rtt_interval, 1},
+    {"trace_probe_tags", "Trace the probe tag an echoing stream received, one row per call and media, in <scenario file name>_<pid>_probe_tags.csv.", SIPP_OPTION_SETFLAG, &dumpProbeTags, 1},
+    {"probe_tags_file", "Set the name of the probe tag file (-trace_probe_tags).", SIPP_OPTION_STRING, &probe_tags_file, 1},
 
 
     {"trace_logs", "Allow tracing of <log> actions in <scenario file name>_<pid>_logs.log.", SIPP_OPTION_SETFLAG, &useLogf, 1},
@@ -1028,6 +1033,8 @@ static void traffic_thread(int &rtp_errors, int &echo_errors)
             last_timer_cycle = clock_tick;
 
             grow_rtp_echo();
+            /* the probe rows of what finished, so a reader follows them */
+            rtpprobe_write_rows();
         }
 
         /* We should never get so busy with running calls that we can't
@@ -1622,6 +1629,7 @@ void sipp_exit(int rc, int rtp_errors, int echo_errors)
 
     screen_exit();
     print_last_stats();
+    rtpprobe_report();
     print_errors();
     if (sp) {
         delete sp;
@@ -2585,6 +2593,13 @@ int main(int argc, char *argv[])
         }
     }
 
+
+    /* 0 turns window rows off; a sub-100 ms window is more rows than a
+     * probe's 50 packets a second can fill */
+    if (rtp_rtt_interval != LONG_MIN && rtp_rtt_interval != 0 &&
+        (rtp_rtt_interval < 100 || rtp_rtt_interval > 3600000)) {
+        ERROR("-rtp_rtt_interval must be 0 or 100 to 3600000 ms, not %ld", rtp_rtt_interval);
+    }
 
     if (dumpInRtt == 1) {
         /* A file for each scenario, named after it as its statistics
