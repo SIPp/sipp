@@ -1,0 +1,19 @@
+#!/bin/sh
+# This regression test is a part of SIPp.
+# -rp, -d and -recv_timeout take a time unit, milliseconds by default,
+# and refuse an unknown one.
+. "`dirname "$0"`/../functions"; init
+
+for opt in -rp -d -recv_timeout; do
+    for v in 2000 5s 250ms 1m; do
+        out=`sippfg -sn uac -i 127.0.0.1 -p 24500 -m 1 -timeout 1s \
+            $opt $v 127.0.0.1:24501 2>&1`
+        test $? = 255 && fail "$opt $v refused: $out"
+    done
+    out=`sippfg -sn uac -i 127.0.0.1 -p 24500 $opt 5x 127.0.0.1:24501 2>&1`
+    case $out in
+        *"$opt, \"5x\" is not a valid time!"*) ;;
+        *) fail "$opt 5x: $out" ;;
+    esac
+done
+ok
