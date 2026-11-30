@@ -379,13 +379,14 @@ enum ArgsError {
 /// SIPp's get_time(): a number with an optional ms/s/m/h unit, seconds by default.
 fn duration(opt: &str, v: &str) -> Result<Duration, String> {
     let split = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
-    let n: f64 = v[..split].parse().map_err(|_| format!("{opt}: invalid time '{v}'"))?;
+    let bad = || format!("{opt}, \"{v}\" is not a valid time!");
+    let n: f64 = v[..split].parse().map_err(|_| bad())?;
     let ms = match &v[split..] {
         "ms" => n,
         "" | "s" => n * 1e3,
         "m" => n * 60e3,
         "h" => n * 3600e3,
-        unit => return Err(format!("{opt}: unknown time unit '{unit}'")),
+        _ => return Err(bad()),
     };
     Ok(Duration::from_millis(ms as u64))
 }
@@ -895,7 +896,7 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
                 rate = num(arg, val()?)?;
                 rate_set = true;
             }
-            "-rp" => rate_period_ms = num(arg, val()?)?,
+            "-rp" => rate_period_ms = duration_ms(arg, val()?).map_err(fatal)?.as_millis() as u64,
             "-l" => {
                 let v = val()?;
                 // SIPp's check, of a -users before it.
@@ -906,8 +907,8 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
                 limit_set = true;
             }
             "-users" => users = Some(num(arg, val()?)?),
-            "-d" => pause_ms = num(arg, val()?)?,
-            "-recv_timeout" => recv_timeout = Some(Duration::from_millis(num(arg, val()?)?)),
+            "-d" => pause_ms = duration_ms(arg, val()?).map_err(fatal)?.as_millis() as u64,
+            "-recv_timeout" => recv_timeout = Some(duration_ms(arg, val()?).map_err(fatal)?),
             "-timeout" => timeout = Some(duration(arg, val()?).map_err(fatal)?),
             "-timeout_error" => timeout_error = true,
             "-plugin" => plugin::load(val()?).map_err(fatal)?,
@@ -4613,21 +4614,31 @@ mod rate_tests {
         assert_eq!(rtp_check_failed(0b101), "patterns 1, 3");
     }
 
+    /// parse_args() of a uac given `opt v`.
+    fn args(opt: &str, v: &str) -> Args {
+        let argv: Vec<String> = ["-sn", "uac", opt, v, "127.0.0.1"].map(String::from).into();
+        parse_args(&argv).unwrap_or_else(|e| match e {
+            ArgsError::Exit(_, e) | ArgsError::Logged(e, _) => panic!("{opt} {v}: {e}"),
+            ArgsError::Quit(code) => panic!("{opt} {v}: quit {code}"),
+        })
+    }
+
     #[test]
     fn timeout_to_the_millisecond() {
-        let timeout = |t: &str| {
-            let argv: Vec<String> = ["-sn", "uac", "-timeout", t, "127.0.0.1"].map(String::from).into();
-            match parse_args(&argv) {
-                Ok(args) => args.timeout,
-                Err(ArgsError::Exit(code, e)) => panic!("{code}: {e}"),
-                Err(ArgsError::Logged(e, _)) => panic!("{e}"),
-                Err(ArgsError::Quit(code)) => panic!("{code}"),
-            }
-        };
+        let timeout = |t: &str| args("-timeout", t).timeout;
         assert_eq!(timeout("500ms"), Some(Duration::from_millis(500)));
         assert_eq!(timeout("1900ms"), Some(Duration::from_millis(1900)));
         assert_eq!(timeout("2"), Some(Duration::from_secs(2)));
         assert_eq!(timeout("0"), None);
+    }
+
+    #[test]
+    fn millisecond_options_take_a_unit() {
+        for (v, ms) in [("2000", 2000), ("5s", 5000), ("250ms", 250), ("1m", 60_000)] {
+            assert_eq!(args("-rp", v).rate_period, Duration::from_millis(ms), "-rp {v}");
+            assert_eq!(args("-d", v).cfg.default_pause, Duration::from_millis(ms), "-d {v}");
+            assert_eq!(args("-recv_timeout", v).cfg.recv_timeout, Some(Duration::from_millis(ms)), "-recv_timeout {v}");
+        }
     }
 
     #[test]
