@@ -849,11 +849,10 @@ pub mod dynamic {
     /// the int's range.
     pub fn next() -> i32 {
         let (start, max, step) = (START.load(Relaxed), MAX.load(Relaxed), STEP.load(Relaxed));
-        NEXT.fetch_update(Relaxed, Relaxed, |id| {
+        NEXT.update(Relaxed, Relaxed, |id| {
             let next = i64::from(id) + i64::from(step);
-            Some(if next > i64::from(max) { start } else { i32::try_from(next).unwrap_or(start) })
+            if next > i64::from(max) { start } else { i32::try_from(next).unwrap_or(start) }
         })
-        .unwrap()
     }
 }
 
