@@ -13,6 +13,9 @@ marked **Breaking**.
 - sipp-rs offers and accepts the X25519MLKEM768 post-quantum key
   exchange in TLS 1.3, first, as SIPp built with OpenSSL 3.5 or later
   does; it had only X25519, P-256 and P-384
+- sipp-rs takes ML-DSA certificates (ML-DSA-44, -65 and -87) in TLS
+  1.3: it checks them, and a chain signed with them, and presents its
+  own, with the key OpenSSL writes (seed alone or with the expanded key)
 
 ## [3.8.1] - 2026-12-16
 

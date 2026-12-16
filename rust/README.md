@@ -110,7 +110,8 @@ else the crate's. `[sipp_version]` drops the `v`, as C does.
   closed when the call ends, shared in turn past `-max_socket`). As in SIPp, a
   client listens on its port too, and takes a request on a connection made to
   it (a BYE to its Contact, say) like any other. TLS uses rustls, with
-  the X25519MLKEM768 key exchange first in TLS 1.3 as OpenSSL 3.5; a
+  the X25519MLKEM768 key exchange first and ML-DSA certificates in TLS
+  1.3, as OpenSSL 3.5; a
   server needs `-tls_cert`/`-tls_key` (default `cacert.pem`/`cakey.pem`),
   which a client presents too, or goes without, warning, when neither is
   given and neither default file is there. As in SIPp, only

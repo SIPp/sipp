@@ -10,6 +10,7 @@ aes = "0.8"
 hmac = "0.12"
 libc = "0.2"
 md-5 = "0.10"
+ml-dsa = { version = "0.1", default-features = false }
 ml-kem = { version = "0.3", default-features = false, features = ["getrandom"] }
 mlua = { version = "0.12", default-features = false, features = ["lua54", "vendored"], optional = true }
 openssl = { version = "0.10", optional = true }
