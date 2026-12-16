@@ -44,6 +44,25 @@ jobs:
           sipp.1
           version.h
 
+  # sipp-rs.exe, cross-built as rust/windows.sh does
+  windows:
+    runs-on: ubuntu-26.04
+    env:
+      LLVM_MINGW: llvm-mingw-20260922-ucrt-ubuntu-22.04-x86_64
+    steps:
+    - uses: actions/checkout@v7
+    - name: build
+      run: |
+        curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20260922/$LLVM_MINGW.tar.xz | \
+          tar -xJ -C $RUNNER_TEMP
+        rustup target add x86_64-pc-windows-gnullvm
+        LLVM_MINGW=$RUNNER_TEMP/$LLVM_MINGW rust/windows.sh --locked
+        cp rust/target/x86_64-pc-windows-gnullvm/release/sipp-rs.exe sipp-rs-windows-x86_64.exe
+    - uses: actions/upload-artifact@v7
+      with:
+        name: windows-x86_64
+        path: sipp-rs-windows-x86_64.exe
+
   docker:
     runs-on: ubuntu-26.04
     steps:
@@ -73,7 +92,7 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
 
   release:
-    needs: static
+    needs: [static, windows]
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -100,4 +119,4 @@ jobs:
     - uses: ncipollo/release-action@v1
       with:
         generateReleaseNotes: true
-        artifacts: "sipp-*.tar.gz,sipp,sipp-linux-*,sipp-rs-linux-*"
+        artifacts: "sipp-*.tar.gz,sipp,sipp-linux-*,sipp-rs-linux-*,sipp-rs-windows-*"
