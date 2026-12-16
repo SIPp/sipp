@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Changes that may break existing scenarios, command lines or builds are
 marked **Breaking**.
 
-## [Unreleased]
+## [3.8.1] - 2026-12-16
 
 ### Added
 
@@ -890,7 +890,7 @@ any earlier release (see the "Memory and CPU per call" entry).
 
 Not documented here.
 
-[Unreleased]: https://github.com/SIPp/sipp/compare/v3.8.0...HEAD
+[3.8.1]: https://github.com/SIPp/sipp/releases/tag/v3.8.1
 [3.8.0]: https://github.com/SIPp/sipp/releases/tag/v3.8.0
 [3.7.9]: https://github.com/SIPp/sipp/releases/tag/v3.7.9
 [3.7.8]: https://github.com/SIPp/sipp/releases/tag/v3.7.8
