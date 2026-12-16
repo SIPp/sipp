@@ -46,6 +46,9 @@ jobs:
       run: sudo apt-get update && sudo apt-get install --yes build-essential cmake libpcap-dev openssl libssl-dev libgsl-dev libsctp-dev liblua5.4-dev libncurses-dev libncurses6 python3-websockets
     - name: build
       run: ./build.sh --full
+    - name: resolve-hostname
+      # sipp without -i resolves the hostname; some runners can't
+      run: getent hosts $(hostname) || echo "$(hostname -I | cut -d' ' -f1) $(hostname)" | sudo tee -a /etc/hosts
     - name: allow-userns
       # the raw socket tests re-run in a user and network namespace
       run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -68,6 +71,9 @@ jobs:
       run: |
         make -j$(nproc) sipp_unittest
         ./sipp_unittest
+    - name: resolve-hostname
+      # sipp without -i resolves the hostname; some runners can't
+      run: getent hosts $(hostname) || echo "$(hostname -I | cut -d' ' -f1) $(hostname)" | sudo tee -a /etc/hosts
     - name: allow-userns
       # the raw socket tests re-run in a user and network namespace
       run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
