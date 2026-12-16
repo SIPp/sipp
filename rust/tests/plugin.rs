@@ -27,7 +27,10 @@ const SCENARIO: &str = r#"<?xml version="1.0" encoding="ISO-8859-1" ?>
 #[test]
 fn example_plugin_keywords() {
     let root = env!("CARGO_MANIFEST_DIR");
-    let ok = Command::new(env!("CARGO")).args(["build", "-q", "-p", "sipp-plugin-example"]).current_dir(root).status().unwrap();
+    let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_sipp-rs")).parent().unwrap();
+    // In the profile of the sipp-rs under test.
+    let release = bin_dir.ends_with("release").then_some("--release");
+    let ok = Command::new(env!("CARGO")).args(["build", "-q", "-p", "sipp-plugin-example"]).args(release).current_dir(root).status().unwrap();
     assert!(ok.success());
     let dir = std::env::temp_dir().join(format!("sipp-rs-plugin-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -38,7 +41,6 @@ fn example_plugin_keywords() {
     peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     // Next to sipp-rs: the build above is for its target (CARGO_BUILD_TARGET
     // too), into its directory.
-    let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_sipp-rs")).parent().unwrap();
     let so = format!("{}/{}sipp_plugin_example{}", bin_dir.display(), std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
     let run = Command::new(env!("CARGO_BIN_EXE_sipp-rs"))
         .args(["-sf", xml.to_str().unwrap(), "-plugin", &so, "-m", "1", "-p", "0", "-nostdin", "-timeout", "5"])

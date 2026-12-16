@@ -33,9 +33,12 @@ jobs:
     - name: test
       # a hung test fails the job in minutes, not hours
       timeout-minutes: 10
-      run: cargo test --workspace --locked --no-fail-fast
-    - name: build
-      run: cargo build --release --locked
+      # release: the binary it tests is the artifact
+      run: cargo test --workspace --release --locked --no-fail-fast
+    - uses: actions/upload-artifact@v7
+      with:
+        name: sipp-rs
+        path: rust/target/release/sipp-rs
     - name: allow-userns
       # the raw socket tests re-run in a user and network namespace, and
       # regress.sh gives the tests their /etc/hosts in a mount namespace
@@ -81,4 +84,8 @@ jobs:
         workspaces: rust
     - name: test
       timeout-minutes: 10
-      run: cargo test --workspace --locked --no-fail-fast
+      run: cargo test --workspace --release --locked --no-fail-fast
+    - uses: actions/upload-artifact@v7
+      with:
+        name: sipp-rs.exe
+        path: rust/target/x86_64-pc-windows-gnullvm/release/sipp-rs.exe
