@@ -76,7 +76,7 @@ jobs:
 
   build-osx:
 
-    runs-on: macos-15-intel
+    runs-on: macOS-latest
 
     steps:
     - uses: actions/checkout@v7

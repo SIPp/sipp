@@ -48,7 +48,7 @@ jobs:
       run: TEST_SKIP_VALGRIND=1 ./regress.sh
 
   macos:
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     steps:
     - uses: actions/checkout@v7
     - uses: Swatinem/rust-cache@v2
