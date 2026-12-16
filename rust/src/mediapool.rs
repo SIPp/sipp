@@ -882,6 +882,8 @@ struct Media {
     sent_before: u64,
     /// Where the next stream numbers its packets from: after the last's.
     seq: u16,
+    /// The SRTP of the last stream that ended, for the next to go on from.
+    srtp: Option<srtp::State>,
     /// What the thread's poll set has of it: the RTP socket, the RTCP one.
     polled: [bool; 2],
     /// The socket's receive buffer before it was made the smallest, while
@@ -1012,7 +1014,9 @@ impl Media {
     /// Its stream has played.
     fn played(&mut self) {
         self.sent_before += self.pattern_sent();
-        self.seq = self.stream.take().map_or(self.seq, |s| s.seq);
+        if let Some(s) = self.stream.take() {
+            (self.seq, self.srtp) = (s.seq, s.srtp.as_ref().map(srtp::Context::state));
+        }
     }
 
     /// What arrived on the media socket: counted, and echoed back or
@@ -1205,6 +1209,13 @@ fn recv_all(sock: &UdpSocket, buf: &mut [u8], mut each: impl FnMut(&[u8], Socket
     }
 }
 
+/// A new SRTP context takes over from the old one's state, when both are.
+fn resume(new: &mut Option<srtp::Context>, old: Option<srtp::State>) {
+    if let (Some(new), Some(old)) = (new.as_mut(), old) {
+        new.resume(old);
+    }
+}
+
 /// rtpstream_echotask(): a packet of the call back to where it came from,
 /// through the call's SRTP, with -srtpcheck_debug's log.
 fn echo(sock: &UdpSocket, pkt: &[u8], from: SocketAddr, rx: &mut Option<srtp::Context>, tx: &mut Option<srtp::Context>, video: bool, probe: &mut Option<EchoProbe>) {
@@ -1294,7 +1305,7 @@ impl TaskState {
                 let m = &mut self.media[video as usize];
                 (m.sock, m.rtcp) = (Some(rtp), rtcp);
             }
-            Cmd::Stream { call, video, mut stream, check, end } => {
+            Cmd::Stream { call, video, mut stream, mut check, end } => {
                 // rtpstream_check_verdict(): the pattern playing gets its
                 // verdict, with what came back of it, and the new stream
                 // its own check.
@@ -1315,8 +1326,16 @@ impl TaskState {
                     (t.pattern, t.first_seq) = (check.as_ref().map_or(-1, |c| i32::from(c.id)), None);
                 }
                 m.sent_before = 0;
-                m.seq = m.stream.as_ref().map_or(m.seq, |s| s.seq);
+                if let Some(s) = m.stream.as_ref() {
+                    (m.seq, m.srtp) = (s.seq, s.srtp.as_ref().map(srtp::Context::state));
+                }
                 stream.seq = m.seq;
+                // Its SRTP goes on from the last stream's, as its numbers,
+                // and so does the check's of what the peer sends.
+                resume(&mut stream.srtp, m.srtp);
+                if let Some(c) = check.as_mut() {
+                    resume(&mut c.rx, m.check.as_ref().and_then(|o| o.rx.as_ref()).map(srtp::Context::state));
+                }
                 m.stream = Some(Box::new(stream));
                 m.stream_end = end;
                 m.pattern = check.is_some();
@@ -1339,8 +1358,13 @@ impl TaskState {
                     s.resume(waited, other);
                 }
             }
-            Cmd::Echo { call, id, video, srtp, failed } => {
+            Cmd::Echo { call, id, video, mut srtp, failed } => {
                 let m = &mut self.media[video as usize];
+                // An update of the echo goes on with its streams' ROCs.
+                if let (Some((rx, tx)), Some((old_rx, old_tx))) = (srtp.as_mut(), m.echo.as_ref()) {
+                    resume(rx, old_rx.as_ref().map(srtp::Context::state));
+                    resume(tx, old_tx.as_ref().map(srtp::Context::state));
+                }
                 (m.echo, m.echo_failed) = (srtp, failed);
                 m.call = call;
                 // Start/update/stop all carry the identity when
@@ -2050,6 +2074,36 @@ mod tests {
         assert_eq!(seqs, [0, 1]);
         assert!(t.media[0].stream.is_none());
         assert_eq!(t.media[0].seq, 2);
+    }
+
+    #[test]
+    fn a_calls_srtp_goes_on_after_a_wrap() {
+        // A stream played again after its numbers wrapped, as after a
+        // re-INVITE, goes on with ROC 1: the peer takes its packets.
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (suite, master) = (srtp::Suite::AesCm128Sha1_80, [7u8; 30]);
+        let stream = || {
+            let mut s = Stream::new(vec![1; 160], 1, media::codec(0, None).unwrap(), sink.local_addr().unwrap(), 1);
+            s.srtp = srtp::Context::new(suite, &master);
+            s
+        };
+        let mut peer = srtp::Context::new(suite, &master).unwrap();
+        let mut buf = [0u8; 16];
+        let mut t = TaskState { media: Default::default(), playback: [None, None, None, None], idle_pass: None, ended: false };
+        let media = UdpSocket::bind("127.0.0.1:0").unwrap();
+        media.set_nonblocking(true).unwrap();
+        t.media[0].sock = Some(media);
+        t.media[0].seq = 65535;
+        let mut pkt = [0u8; 512];
+        for seq in [65535u16, 0] {
+            t.apply(Cmd::Stream { call: 0, video: false, stream: stream(), check: None, end: None }, &mut buf);
+            let s = t.media[0].stream.as_ref().unwrap();
+            t.media[0].send_due(s.next, 0, &mut buf);
+            t.media[0].send_due(Instant::now() + Duration::from_secs(1), 0, &mut buf);
+            let n = sink.recv(&mut pkt).unwrap();
+            assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), seq);
+            assert!(peer.unprotect(&pkt[..n]).is_some(), "seq {seq}");
+        }
     }
 
     #[test]

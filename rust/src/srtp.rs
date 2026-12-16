@@ -164,9 +164,34 @@ pub struct Context {
     last_seq: Option<u16>,
 }
 
+/// A context's place in its stream, kept from one that ended.
+#[derive(Clone, Copy)]
+pub struct State {
+    suite: Suite,
+    salt: [u8; 14],
+    roc: u32,
+    last_seq: Option<u16>,
+}
+
 impl Context {
     pub fn new(suite: Suite, master: &[u8]) -> Option<Context> {
         Some(Context { suite, keys: Box::new(derive(master)?), roc: 0, last_seq: None })
+    }
+
+    /// Where it is in its stream, for the context that takes over from it.
+    pub fn state(&self) -> State {
+        State { suite: self.suite, salt: self.keys.salt, roc: self.roc, last_seq: self.last_seq }
+    }
+
+    /// Goes on from `old`, a context of the same suite and keys: a stream
+    /// played again goes on with its sequence numbers, and so with its ROC
+    /// (RFC 3711 section 3.3.1). New keys start over.
+    pub fn resume(&mut self, old: State) {
+        // The session salt is of the master key and salt: another master
+        // has another one.
+        if old.suite == self.suite && old.salt == self.keys.salt {
+            (self.roc, self.last_seq) = (old.roc, old.last_seq);
+        }
     }
 
     /// The size of its packets' authentication tag.
@@ -722,6 +747,40 @@ mod tests {
                 assert_eq!(rx.unprotect(&srtp).as_deref(), Some(&rtp[..]), "{suite:?} seq {seq}");
             }
         }
+    }
+
+    /// A stream played again after a wrap, as after a re-INVITE, goes on
+    /// with its ROC on both sides: the peer, whose context goes on,
+    /// takes its packets. New keys start over at ROC 0.
+    #[test]
+    fn played_again_keeps_the_roc() {
+        let master = [7u8; 30];
+        let suite = Suite::AesCm128Sha1_80;
+        let packet = |seq: u16| {
+            let mut rtp = vec![0x80, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4];
+            rtp[2..4].copy_from_slice(&seq.to_be_bytes());
+            rtp.extend_from_slice(b"payload bytes");
+            rtp
+        };
+        let (mut tx, mut rx, mut peer) =
+            (Context::new(suite, &master).unwrap(), Context::new(suite, &master).unwrap(), Context::new(suite, &master).unwrap());
+        for seq in [65535u16, 0] {
+            let srtp = tx.protect(&packet(seq)).unwrap();
+            assert!(rx.unprotect(&srtp).is_some());
+            assert!(peer.unprotect(&srtp).is_some());
+        }
+        let late = tx.protect(&packet(1)).unwrap();
+
+        let mut tx2 = Context::new(suite, &master).unwrap();
+        tx2.resume(tx.state());
+        assert_eq!(peer.unprotect(&tx2.protect(&packet(2)).unwrap()).as_deref(), Some(&packet(2)[..]));
+        let mut rx2 = Context::new(suite, &master).unwrap();
+        rx2.resume(rx.state());
+        assert_eq!(rx2.unprotect(&late).as_deref(), Some(&packet(1)[..]));
+
+        let mut fresh = Context::new(suite, &[8u8; 30]).unwrap();
+        fresh.resume(tx.state());
+        assert_eq!(fresh.roc, 0);
     }
 
     /// Each suite's new key on our a=crypto line, as the peer reads it,
