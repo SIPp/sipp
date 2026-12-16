@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Changes that may break existing scenarios, command lines or builds are
 marked **Breaking**.
 
+## [Unreleased]
+
+### Added
+
+- sipp-rs offers and accepts the X25519MLKEM768 post-quantum key
+  exchange in TLS 1.3, first, as SIPp built with OpenSSL 3.5 or later
+  does; it had only X25519, P-256 and P-384
+
 ## [3.8.1] - 2026-12-16
 
 ### Added
@@ -890,6 +898,7 @@ any earlier release (see the "Memory and CPU per call" entry).
 
 Not documented here.
 
+[Unreleased]: https://github.com/SIPp/sipp/compare/v3.8.1...HEAD
 [3.8.1]: https://github.com/SIPp/sipp/releases/tag/v3.8.1
 [3.8.0]: https://github.com/SIPp/sipp/releases/tag/v3.8.0
 [3.7.9]: https://github.com/SIPp/sipp/releases/tag/v3.7.9

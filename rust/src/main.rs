@@ -28,6 +28,7 @@ mod log;
 mod media;
 mod mediapool;
 mod milenage;
+mod mlkem;
 mod net;
 mod pcap;
 mod lua;

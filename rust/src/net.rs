@@ -599,7 +599,10 @@ impl Tls {
             let contexts = crate::tls_openssl::Contexts::new(ours, server, opts)?;
             return Ok(Tls { backend: Backend::OpenSsl(contexts), handshake_timeout: opts.handshake_timeout });
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // X25519MLKEM768 first, as OpenSSL 3.5 and rustls with aws-lc-rs.
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups.insert(0, crate::mlkem::X25519MLKEM768);
+        let provider = Arc::new(provider);
         let versions: &[&rustls::SupportedProtocolVersion] = match opts.version {
             None | Some(0.0) => rustls::DEFAULT_VERSIONS,
             Some(1.2) => &[&rustls::version::TLS12],
