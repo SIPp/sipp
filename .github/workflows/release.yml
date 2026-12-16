@@ -57,11 +57,11 @@ jobs:
           tar -xJ -C $RUNNER_TEMP
         rustup target add x86_64-pc-windows-gnullvm
         LLVM_MINGW=$RUNNER_TEMP/$LLVM_MINGW rust/windows.sh --locked
-        cp rust/target/x86_64-pc-windows-gnullvm/release/sipp-rs.exe sipp-rs-windows-x86_64.exe
+        cp rust/target/x86_64-pc-windows-gnullvm/release/sipp-rs.exe .
     - uses: actions/upload-artifact@v7
       with:
         name: windows-x86_64
-        path: sipp-rs-windows-x86_64.exe
+        path: sipp-rs.exe
 
   docker:
     runs-on: ubuntu-26.04
@@ -119,4 +119,4 @@ jobs:
     - uses: ncipollo/release-action@v1
       with:
         generateReleaseNotes: true
-        artifacts: "sipp-*.tar.gz,sipp,sipp-linux-*,sipp-rs-linux-*,sipp-rs-windows-*"
+        artifacts: "sipp-*.tar.gz,sipp,sipp-linux-*,sipp-rs-linux-*,sipp-rs.exe"
