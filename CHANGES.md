@@ -42,6 +42,9 @@ marked **Breaking**.
   authenticated with the previous rollover counter, so every received
   packet after the wrap failed and the counter never went up, and a
   late packet from before the wrap put it back
+- Without `-i` or a remote host, a hostname that does not resolve no
+  longer ends the run at startup: SIPp warns and uses 127.0.0.1, as
+  sipp-rs does
 
 ## [3.8.0] - 2026-10-13
 

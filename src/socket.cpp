@@ -3105,7 +3105,13 @@ int open_connections()
             }
 
             /* Resolving local IP */
-            if ((ret = getaddrinfo(local_ip.c_str(), nullptr, &hints, &local_addr)) != 0) {
+            ret = getaddrinfo(local_ip.c_str(), nullptr, &hints, &local_addr);
+            if (ret != 0 && !bind_specific) {
+                WARNING("Can't resolve local hostname '%s' (%s), using 127.0.0.1", local_ip.c_str(), gai_strerror(ret));
+                local_ip = "127.0.0.1";
+                ret = getaddrinfo(local_ip.c_str(), nullptr, &hints, &local_addr);
+            }
+            if (ret != 0) {
 #ifdef EAI_ADDRFAMILY
                 if (ret == EAI_ADDRFAMILY) {
                     ERROR("Network family mismatch for local (%s) and remote (%s, %d) IP", local_ip.c_str(),
