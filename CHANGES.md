@@ -38,6 +38,10 @@ marked **Breaking**.
 - A received request with a method of 64 bytes or more, or a message
   without a space, no longer ends the run; the call gets it as any
   other message (#1295, reported by DicksonWu654)
+- SRTP keeps working after the RTP sequence number wraps: packets were
+  authenticated with the previous rollover counter, so every received
+  packet after the wrap failed and the counter never went up, and a
+  late packet from before the wrap put it back
 
 ## [3.8.0] - 2026-10-13
 

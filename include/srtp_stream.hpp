@@ -95,10 +95,11 @@ private:
      * out: -1 for none, -3 for an unknown cipher */
     int crypt(const unsigned char *in, size_t length, const unsigned char iv[AES_BLOCK_SIZE],
               std::vector<unsigned char> &out);
-    /* The authentication tag of length bytes of data and the ROC: -1
+    /* The authentication tag of length bytes of data and the ROC v: -1
      * without an authentication key, -2 if the HMAC fails, -3 for an
      * unknown one */
-    int authenticationTag(const unsigned char *data, size_t length, std::array<unsigned char, EVP_MAX_MD_SIZE> &tag);
+    int authenticationTag(const unsigned char *data, size_t length, unsigned long v,
+                          std::array<unsigned char, EVP_MAX_MD_SIZE> &tag);
 
     unsigned int _ssrc = 0;
     unsigned int _tag = 0;

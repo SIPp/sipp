@@ -242,11 +242,11 @@ int SrtpStream::crypt(const unsigned char *in, size_t length, const unsigned cha
     }
 }
 
-int SrtpStream::authenticationTag(const unsigned char *data, size_t length,
+int SrtpStream::authenticationTag(const unsigned char *data, size_t length, unsigned long v,
                                   std::array<unsigned char, EVP_MAX_MD_SIZE> &tag)
 {
-    unsigned char roc[4] = {static_cast<unsigned char>(_ROC >> 24), static_cast<unsigned char>(_ROC >> 16),
-                            static_cast<unsigned char>(_ROC >> 8), static_cast<unsigned char>(_ROC)};
+    unsigned char roc[4] = {static_cast<unsigned char>(v >> 24), static_cast<unsigned char>(v >> 16),
+                            static_cast<unsigned char>(v >> 8), static_cast<unsigned char>(v)};
     unsigned int tag_len = 0;
 
     if (!_auth_key_set) {
@@ -279,8 +279,8 @@ int SrtpStream::processOutgoingPacket(unsigned short SEQ_s, const std::vector<un
         return -1; // ENCRYPTION FAILURE
     }
 
-    // Authenticate it and its header with the ROC (section 4.2), and append the tag
-    if (authenticationTag(packet.data(), packet.size(), tag) != 0) {
+    // Authenticate it and its header with its ROC (section 4.2), and append the tag
+    if (authenticationTag(packet.data(), packet.size(), v_s, tag) != 0) {
         return -2;
     }
     srtp_packet.assign(packet.begin(), packet.end());
@@ -320,8 +320,10 @@ int SrtpStream::processIncomingPacket(unsigned short SEQ_r, const std::vector<un
         return -5;
     }
 
-    // Verify the tag (RFC 3711 section 4.2)
-    if (authenticationTag(srtp_packet.data(), authenticated, tag) != 0) {
+    // Verify the tag with the packet's ROC (RFC 3711 section 4.2): with
+    // the stream's, a packet after a rollover always failed, and the ROC
+    // that only a packet that passes updates never went up
+    if (authenticationTag(srtp_packet.data(), authenticated, v_r, tag) != 0) {
         return -6;
     }
     if (memcmp(tag.data(), srtp_packet.data() + srtp_packet.size() - tag_len, tag_len) != 0) {
@@ -336,16 +338,21 @@ int SrtpStream::processIncomingPacket(unsigned short SEQ_r, const std::vector<un
         return -2; // DECRYPTION FAILURE
     }
 
-    // Update the ROC and s_l (section 3.3.1)
-    _ROC = v_r;
-    _s_l = SEQ_r;
-    _s_l_set = true;
+    // Update the ROC and s_l for a newer packet only (section 3.3.1): a
+    // late one from before a rollover put the ROC back
+    if (!_s_l_set || v_r > _ROC || (v_r == _ROC && SEQ_r > _s_l)) {
+        _ROC = v_r;
+        _s_l = SEQ_r;
+        _s_l_set = true;
+    }
 
     return 0;
 }
 
 #ifdef GTEST
 #include "gtest/gtest.h"
+
+#include <map>
 
 // A stream that takes the keys of another context protects with those,
 // and not with the AES and HMAC keys it had
@@ -381,6 +388,46 @@ TEST(SrtpStream, TakesNewKeys)
     rx = b;
     ASSERT_EQ(0, rx.processIncomingPacket(1, packet, rx_header, rx_payload));
     EXPECT_EQ(payload, rx_payload);
+}
+
+// The packets after a sequence number rollover are protected and
+// verified with ROC 1 (RFC 3711 section 3.3.1): one lost at the wrap, or
+// a late one from before it, does not leave the receiver on ROC 0
+TEST(SrtpStream, Rollover)
+{
+    JLSRTP keys(0x12345678, "127.0.0.1", 0);
+    SrtpStream tx;
+    SrtpStream rx;
+    SrtpStream lossy;
+    std::vector<unsigned char> payload(160, 0x55);
+    std::vector<unsigned char> rx_header;
+    std::vector<unsigned char> rx_payload;
+
+    ASSERT_EQ(0, keys.generateMasterKey(PRIMARY_CRYPTO));
+    ASSERT_EQ(0, keys.generateMasterSalt(PRIMARY_CRYPTO));
+    keys.setSrtpPayloadSize(160);
+    ASSERT_EQ(0, keys.deriveSessionEncryptionKey());
+    ASSERT_EQ(0, keys.deriveSessionSaltingKey());
+    ASSERT_EQ(0, keys.deriveSessionAuthenticationKey());
+    tx = keys;
+    rx = keys;
+    lossy = keys;
+
+    std::map<unsigned short, std::vector<unsigned char>> packets;
+    std::vector<unsigned char> header = {0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x12, 0x34, 0x56, 0x78};
+    for (unsigned short seq : {65534, 65535, 0, 1, 2}) {
+        header[2] = seq >> 8;
+        header[3] = seq & 0xFF;
+        ASSERT_EQ(0, tx.processOutgoingPacket(seq, header, payload, packets[seq]));
+    }
+    for (unsigned short seq : {65534, 65535, 0, 1, 2}) {
+        EXPECT_EQ(0, rx.processIncomingPacket(seq, packets[seq], rx_header, rx_payload)) << seq;
+        EXPECT_EQ(payload, rx_payload) << seq;
+    }
+    for (unsigned short seq : {65535, 1, 65534, 2}) {
+        EXPECT_EQ(0, lossy.processIncomingPacket(seq, packets[seq], rx_header, rx_payload)) << seq;
+        EXPECT_EQ(payload, rx_payload) << seq;
+    }
 }
 
 #endif // GTEST
