@@ -85,11 +85,22 @@ SrtpStream &SrtpStream::operator=(const JLSRTP &from)
     const std::vector<unsigned char> &salt_key = from._session_salt_key;
     const std::vector<unsigned char> &auth_key = from._session_auth_key;
 
+    /* The same SSRC and session keys = the same SRTP stream, played again (e.g. after a re-INVITE):
+     * its SEQ goes on, so its ROC must go on too (RFC 3711 section 3.3.1) */
+    const bool same_stream = _ssrc == from._id.ssrc && _auth_key_set && _salt_key_set &&
+                             enc_key.size() == _enc_key_length && salt_key.size() == _salt_key.size() &&
+                             auth_key.size() == _auth_key.size() &&
+                             std::equal(enc_key.begin(), enc_key.end(), _enc_key.begin()) &&
+                             std::equal(salt_key.begin(), salt_key.end(), _salt_key.begin()) &&
+                             std::equal(auth_key.begin(), auth_key.end(), _auth_key.begin());
+
     _ssrc = from._id.ssrc;
     _tag = from.getCryptoTag();
-    _ROC = 0;
-    _s_l = 0;
-    _s_l_set = false;
+    if (!same_stream) {
+        _ROC = 0;
+        _s_l = 0;
+        _s_l_set = false;
+    }
     _cipher = active ? active->cipher_algorithm : INVALID_CIPHER;
     _hash = active ? active->hmac_algorithm : INVALID_HASH;
     _srtp_header_size = from._srtp_header_size;
@@ -391,8 +402,9 @@ TEST(SrtpStream, TakesNewKeys)
 }
 
 // The packets after a sequence number rollover are protected and
-// verified with ROC 1 (RFC 3711 section 3.3.1): one lost at the wrap, or
-// a late one from before it, does not leave the receiver on ROC 0
+// verified with ROC 1 (RFC 3711 section 3.3.1): one lost at the wrap, a
+// late one from before it, or playing the stream again, does not leave
+// it on ROC 0
 TEST(SrtpStream, Rollover)
 {
     JLSRTP keys(0x12345678, "127.0.0.1", 0);
@@ -415,7 +427,7 @@ TEST(SrtpStream, Rollover)
 
     std::map<unsigned short, std::vector<unsigned char>> packets;
     std::vector<unsigned char> header = {0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x12, 0x34, 0x56, 0x78};
-    for (unsigned short seq : {65534, 65535, 0, 1, 2}) {
+    for (unsigned short seq : {65534, 65535, 0, 1, 2, 3}) {
         header[2] = seq >> 8;
         header[3] = seq & 0xFF;
         ASSERT_EQ(0, tx.processOutgoingPacket(seq, header, payload, packets[seq]));
@@ -428,6 +440,16 @@ TEST(SrtpStream, Rollover)
         EXPECT_EQ(0, lossy.processIncomingPacket(seq, packets[seq], rx_header, rx_payload)) << seq;
         EXPECT_EQ(payload, rx_payload) << seq;
     }
+
+    // Playing the stream again, as rtp_stream does after a re-INVITE,
+    // with its SSRC and keys keeps its ROC: its SEQ goes on
+    rx = keys;
+    EXPECT_EQ(0, rx.processIncomingPacket(3, packets[3], rx_header, rx_payload));
+    tx = keys;
+    header[2] = 0;
+    header[3] = 4;
+    ASSERT_EQ(0, tx.processOutgoingPacket(4, header, payload, packets[4]));
+    EXPECT_EQ(0, lossy.processIncomingPacket(4, packets[4], rx_header, rx_payload));
 }
 
 #endif // GTEST

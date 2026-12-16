@@ -52,7 +52,7 @@ class SrtpStream
 public:
     /* Takes the session keys, the active crypto, the SSRC and the SRTP
      * header and payload sizes of a context, and starts the packet index
-     * over */
+     * over - unless the SSRC and the session keys are the ones it has */
     SrtpStream &operator=(const JLSRTP &from);
 
     /* As JLSRTP's */
