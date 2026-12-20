@@ -175,6 +175,8 @@ fn crypto_keyword(name: &str) -> Option<Crypto> {
         "cryptosuiteaescm256sha132" => CryptoWhat::Suite(Suite::AesCm256Sha1_32),
         "cryptosuitenullsha180" => CryptoWhat::Suite(Suite::NullSha1_80),
         "cryptosuitenullsha132" => CryptoWhat::Suite(Suite::NullSha1_32),
+        "cryptosuiteaesgcm128_" => CryptoWhat::Suite(Suite::AesGcm128),
+        "cryptosuiteaesgcm256_" => CryptoWhat::Suite(Suite::AesGcm256),
         "ueaescm128sha180" => CryptoWhat::Unencrypted(Suite::AesCm128Sha1_80),
         "ueaescm128sha132" => CryptoWhat::Unencrypted(Suite::AesCm128Sha1_32),
         _ => return None,

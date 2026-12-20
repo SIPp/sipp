@@ -7,6 +7,7 @@ license = "GPL-2.0-or-later"
 
 [dependencies]
 aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 hmac = "0.12"
 libc = "0.2"
 md-5 = "0.10"

@@ -208,7 +208,8 @@ else the crate's. `[sipp_version]` drops the `v`, as C does.
   SIPp, the plays share a raw socket (root or CAP_NET_RAW), and exit
   with 255 without one.
 - **SRTP** (RFC 3711; AES_CM_128, RFC 6188's AES_192_CM and AES_256_CM,
-  or NULL with HMAC-SHA1-80/32, checked against the RFCs' test vectors):
+  or NULL with HMAC-SHA1-80/32, and RFC 7714's AEAD_AES_128_GCM and
+  AEAD_AES_256_GCM, checked against the RFCs' test vectors and libsrtp):
   the `[cryptotag…]`, `[cryptosuite…]`,
   `[cryptokeyparams…]` and `[ueaescm128sha1…]` keywords for audio and video,
   the peer's `a=crypto` lines, and SIPp's offer/answer choice between the

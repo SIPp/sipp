@@ -1114,7 +1114,7 @@ impl Call {
                 CryptoWhat::Key => {
                     let slot = m.slot(k.slot);
                     if offset >= 0 {
-                        slot.key = srtp::new_master(slot.suite.key_len());
+                        slot.key = srtp::new_master(slot.suite);
                     }
                     p.keys[k.slot] = srtp::base64(&slot.key);
                     let how = if offset >= 0 { "generating new" } else { "reusing old" };

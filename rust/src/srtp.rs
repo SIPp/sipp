@@ -1,8 +1,11 @@
 //! SRTP (RFC 3711) for the AES_CM_128, AES_192_CM, AES_256_CM (RFC 6188)
-//! and NULL ciphers with HMAC-SHA1-80/32, the suites SIPp offers.
+//! and NULL ciphers with HMAC-SHA1-80/32, and AEAD_AES_128_GCM and
+//! AEAD_AES_256_GCM (RFC 7714), the suites SIPp offers.
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
+use aes_gcm::aead::{AeadInPlace, Nonce, Tag};
+use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 
@@ -16,6 +19,10 @@ pub enum Suite {
     AesCm256Sha1_32,
     NullSha1_80,
     NullSha1_32,
+    /// AEAD_AES_128_GCM and AEAD_AES_256_GCM: a 96-bit master salt, no HMAC and
+    /// the cipher's own 16-byte tag.
+    AesGcm128,
+    AesGcm256,
 }
 
 impl Suite {
@@ -29,6 +36,8 @@ impl Suite {
             "AES_256_CM_HMAC_SHA1_32" => Suite::AesCm256Sha1_32,
             "NULL_HMAC_SHA1_80" => Suite::NullSha1_80,
             "NULL_HMAC_SHA1_32" => Suite::NullSha1_32,
+            "AEAD_AES_128_GCM" => Suite::AesGcm128,
+            "AEAD_AES_256_GCM" => Suite::AesGcm256,
             _ => return None,
         })
     }
@@ -43,11 +52,26 @@ impl Suite {
             Suite::AesCm256Sha1_32 => "AES_256_CM_HMAC_SHA1_32",
             Suite::NullSha1_80 => "NULL_HMAC_SHA1_80",
             Suite::NullSha1_32 => "NULL_HMAC_SHA1_32",
+            Suite::AesGcm128 => "AEAD_AES_128_GCM",
+            Suite::AesGcm256 => "AEAD_AES_256_GCM",
         }
     }
 
     fn tag_len(self) -> usize {
-        if self.name().ends_with("_80") { 10 } else { 4 }
+        match self {
+            Suite::AesGcm128 | Suite::AesGcm256 => 16,
+            _ if self.name().ends_with("_80") => 10,
+            _ => 4,
+        }
+    }
+
+    pub fn is_gcm(self) -> bool {
+        matches!(self, Suite::AesGcm128 | Suite::AesGcm256)
+    }
+
+    /// The master salt after the key: 14 bytes, 12 in the AES-GCM suites (RFC 7714).
+    pub fn salt_len(self) -> usize {
+        if self.is_gcm() { GCM_SALT_LEN } else { SALT_LEN }
     }
 
     fn encrypts(self) -> bool {
@@ -59,14 +83,15 @@ impl Suite {
     pub fn key_len(self) -> usize {
         match self {
             Suite::AesCm192Sha1_80 | Suite::AesCm192Sha1_32 => 24,
-            Suite::AesCm256Sha1_80 | Suite::AesCm256Sha1_32 => 32,
+            Suite::AesCm256Sha1_80 | Suite::AesCm256Sha1_32 | Suite::AesGcm256 => 32,
             _ => 16,
         }
     }
 }
 
-/// The master salt, 14 bytes after the key in all suites.
+/// The master salt, 14 bytes after the key in all suites but those of AES-GCM.
 pub const SALT_LEN: usize = 14;
+pub const GCM_SALT_LEN: usize = 12;
 
 /// AES of the key's length, as JLSRTP keys it for both the key derivation
 /// and the session cipher.
@@ -124,33 +149,88 @@ fn aes_cm(key: &Aes, iv: [u8; 16], data: &mut [u8]) {
 /// The session keys derived from a master key (RFC 3711 4.3, kdr 0), the
 /// encryption key as long as the master key (RFC 6188 3).
 struct Keys {
-    cipher: Aes,
+    /// The session salt: 14 bytes, the first 12 of them for AES-GCM.
     salt: [u8; 14],
-    /// HMAC-SHA1 keyed with the authentication key: its pads hashed once,
-    /// and cloned for each packet.
-    mac: Hmac<Sha1>,
+    session: Session,
+}
+
+enum Session {
+    Cm {
+        cipher: Aes,
+        /// HMAC-SHA1 keyed with the authentication key: its pads hashed once,
+        /// and cloned for each packet.
+        mac: Hmac<Sha1>,
+    },
+    /// AES-GCM, with its key schedule and GHASH key made once for the stream:
+    /// a packet only sets its IV.
+    Gcm(Gcm),
+}
+
+enum Gcm {
+    A128(Box<Aes128Gcm>),
+    A256(Box<Aes256Gcm>),
+}
+
+impl Gcm {
+    fn new(key: &[u8]) -> Option<Gcm> {
+        Some(match key.len() {
+            16 => Gcm::A128(Box::new(Aes128Gcm::new(key.into()))),
+            32 => Gcm::A256(Box::new(Aes256Gcm::new(key.into()))),
+            _ => return None,
+        })
+    }
+
+    /// Encrypts `payload` in place, `header` the associated data: the tag.
+    fn seal(&self, nonce: &[u8; 12], header: &[u8], payload: &mut [u8]) -> Option<Tag<Aes128Gcm>> {
+        let nonce = Nonce::<Aes128Gcm>::from_slice(nonce);
+        match self {
+            Gcm::A128(k) => k.encrypt_in_place_detached(nonce, header, payload).ok(),
+            Gcm::A256(k) => k.encrypt_in_place_detached(nonce, header, payload).ok(),
+        }
+    }
+
+    /// Decrypts `payload` in place if `tag` holds.
+    fn open(&self, nonce: &[u8; 12], header: &[u8], payload: &mut [u8], tag: &[u8]) -> bool {
+        let nonce = Nonce::<Aes128Gcm>::from_slice(nonce);
+        let tag = Tag::<Aes128Gcm>::from_slice(tag);
+        match self {
+            Gcm::A128(k) => k.decrypt_in_place_detached(nonce, header, payload, tag).is_ok(),
+            Gcm::A256(k) => k.decrypt_in_place_detached(nonce, header, payload, tag).is_ok(),
+        }
+    }
 }
 
 /// `master` is the key and its salt, whose length (16, 24 or 32 bytes)
-/// picks the AES, as in SIPp; None for any other.
-fn derive(master: &[u8]) -> Option<Keys> {
-    let key_len = master.len().checked_sub(SALT_LEN)?;
+/// picks the AES, as in SIPp; None for any other. The 96-bit salt of AES-GCM
+/// has 16 zero bits added at its end for the derivation, as libsrtp does.
+fn derive(suite: Suite, master: &[u8]) -> Option<Keys> {
+    let salt_len = suite.salt_len();
+    let key_len = master.len().checked_sub(salt_len)?;
     let master_key = Aes::new(&master[..key_len])?;
     let master_salt = &master[key_len..];
     let prf = |label: u8, len: usize| -> Vec<u8> {
         // x = (label || r) XOR master_salt, right-aligned, r = 0; IV = x * 2^16.
         let mut iv = [0u8; 16];
-        iv[..14].copy_from_slice(master_salt);
+        iv[..salt_len].copy_from_slice(master_salt);
         iv[7] ^= label;
         let mut out = vec![0u8; len];
         aes_cm(&master_key, iv, &mut out);
         out
     };
-    Some(Keys {
-        cipher: Aes::new(&prf(0, key_len))?,
-        salt: prf(2, 14).try_into().unwrap(),
-        mac: <Hmac<Sha1> as Mac>::new_from_slice(&prf(1, 20)).expect("any key length"),
-    })
+    let mut salt = [0u8; 14];
+    salt[..salt_len].copy_from_slice(&prf(2, salt_len));
+    let session = if suite.is_gcm() {
+        if suite.key_len() != key_len {
+            return None;
+        }
+        Session::Gcm(Gcm::new(&prf(0, key_len))?)
+    } else {
+        Session::Cm {
+            cipher: Aes::new(&prf(0, key_len))?,
+            mac: <Hmac<Sha1> as Mac>::new_from_slice(&prf(1, 20)).expect("any key length"),
+        }
+    };
+    Some(Keys { salt, session })
 }
 
 /// One direction of an SRTP stream: its keys and rollover counter.
@@ -175,7 +255,7 @@ pub struct State {
 
 impl Context {
     pub fn new(suite: Suite, master: &[u8]) -> Option<Context> {
-        Some(Context { suite, keys: Box::new(derive(master)?), roc: 0, last_seq: None })
+        Some(Context { suite, keys: Box::new(derive(suite, master)?), roc: 0, last_seq: None })
     }
 
     /// Where it is in its stream, for the context that takes over from it.
@@ -211,6 +291,19 @@ impl Context {
         (len <= p.len()).then_some(len)
     }
 
+    /// The IV of an AES-GCM packet: the salt XOR 0 || SSRC || ROC || SEQ (RFC 7714 section 8.1).
+    fn gcm_iv(&self, ssrc: [u8; 4], index: u64) -> [u8; 12] {
+        let mut iv = [0u8; 12];
+        iv.copy_from_slice(&self.keys.salt[..12]);
+        for (i, b) in ssrc.iter().enumerate() {
+            iv[2 + i] ^= b;
+        }
+        for (i, b) in index.to_be_bytes()[2..].iter().enumerate() {
+            iv[6 + i] ^= b;
+        }
+        iv
+    }
+
     fn iv(&self, ssrc: [u8; 4], index: u64) -> [u8; 16] {
         let mut iv = [0u8; 16];
         iv[..14].copy_from_slice(&self.keys.salt);
@@ -225,7 +318,8 @@ impl Context {
 
     /// The whole HMAC-SHA1, of which the suite's tag is the start.
     fn tag(&self, authenticated: &[u8], roc: u32) -> [u8; 20] {
-        let mut mac = self.keys.mac.clone();
+        let Session::Cm { mac, .. } = &self.keys.session else { return [0; 20] };
+        let mut mac = mac.clone();
         mac.update(authenticated);
         mac.update(&roc.to_be_bytes());
         let mut tag = [0; 20];
@@ -250,9 +344,16 @@ impl Context {
         self.last_seq = Some(seq);
         out.clear();
         out.extend_from_slice(rtp);
-        if self.suite.encrypts() {
+        if let Session::Gcm(gcm) = &self.keys.session {
+            let iv = self.gcm_iv(rtp[8..12].try_into().unwrap(), (u64::from(self.roc) << 16) | u64::from(seq));
+            let (header, payload) = out.split_at_mut(hdr);
+            let Some(tag) = gcm.seal(&iv, header, payload) else { return false };
+            out.extend_from_slice(&tag);
+            return true;
+        }
+        if let (true, Session::Cm { cipher, .. }) = (self.suite.encrypts(), &self.keys.session) {
             let iv = self.iv(rtp[8..12].try_into().unwrap(), (u64::from(self.roc) << 16) | u64::from(seq));
-            aes_cm(&self.keys.cipher, iv, &mut out[hdr..]);
+            aes_cm(cipher, iv, &mut out[hdr..]);
         }
         let tag = self.tag(out, self.roc);
         out.extend_from_slice(&tag[..self.suite.tag_len()]);
@@ -282,18 +383,26 @@ impl Context {
             Some(last) if last >= 0x8000 && seq < last - 0x8000 => self.roc.wrapping_add(1),
             Some(_) => self.roc,
         };
-        if self.tag(body, roc)[..tag_len] != *tag {
+        out.clear();
+        out.extend_from_slice(body);
+        if let Session::Gcm(gcm) = &self.keys.session {
+            // The tag is the cipher's: the packet is authenticated as it is decrypted.
+            let iv = self.gcm_iv(body[8..12].try_into().unwrap(), (u64::from(roc) << 16) | u64::from(seq));
+            let (header, payload) = out.split_at_mut(hdr);
+            if !gcm.open(&iv, header, payload, tag) {
+                out.clear();
+                return false;
+            }
+        } else if self.tag(body, roc)[..tag_len] != *tag {
             return false;
         }
         if roc == self.roc.wrapping_add(1) || self.last_seq.is_none_or(|last| roc == self.roc && seq > last) {
             self.roc = roc;
             self.last_seq = Some(seq);
         }
-        out.clear();
-        out.extend_from_slice(body);
-        if self.suite.encrypts() {
+        if let (true, Session::Cm { cipher, .. }) = (self.suite.encrypts(), &self.keys.session) {
             let iv = self.iv(body[8..12].try_into().unwrap(), (u64::from(roc) << 16) | u64::from(seq));
-            aes_cm(&self.keys.cipher, iv, &mut out[hdr..]);
+            aes_cm(cipher, iv, &mut out[hdr..]);
         }
         true
     }
@@ -302,7 +411,14 @@ impl Context {
 impl Suite {
     /// The same authentication without encryption, for UNENCRYPTED_SRTP.
     fn unencrypted(self) -> Suite {
-        if self.tag_len() == 10 { Suite::NullSha1_80 } else { Suite::NullSha1_32 }
+        // AES-GCM has no UNENCRYPTED_SRTP: its tag is the cipher's.
+        if self.is_gcm() {
+            self
+        } else if self.tag_len() == 10 {
+            Suite::NullSha1_80
+        } else {
+            Suite::NullSha1_32
+        }
     }
 }
 
@@ -356,9 +472,10 @@ impl Line {
         let key_len = Suite::from_name(&self.suite).map_or(16, Suite::key_len);
         // SIPp's base64Decode() stops at a character not of base64.
         let b64 = &self.key[..self.key.find(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/')).unwrap_or(self.key.len())];
-        let key = unbase64(b64).filter(|k| k.len() == key_len + SALT_LEN);
+        let salt_len = Suite::from_name(&self.suite).map_or(SALT_LEN, Suite::salt_len);
+        let key = unbase64(b64).filter(|k| k.len() == key_len + salt_len);
         if key.is_none() {
-            warnings.push(format!("SRTP: ignoring the {} key {}: not a {key_len}-byte key and a 14-byte salt", self.suite, self.key));
+            warnings.push(format!("SRTP: ignoring the {} key {}: not a {key_len}-byte key and a {salt_len}-byte salt", self.suite, self.key));
         }
         key
     }
@@ -544,10 +661,10 @@ impl MediaCrypto {
     }
 }
 
-/// Random bytes for a new master key of `key_len` bytes and its salt.
-pub fn new_master(key_len: usize) -> Vec<u8> {
+/// Random bytes for a new master key of the suite's key length and its salt.
+pub fn new_master(suite: Suite) -> Vec<u8> {
     use std::io::Read;
-    let mut key = vec![0u8; key_len + SALT_LEN];
+    let mut key = vec![0u8; suite.key_len() + suite.salt_len()];
     if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut key)).is_err() {
         // ponytail: no /dev/urandom (not Linux): a time-seeded key, fine for a test tool.
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -685,15 +802,16 @@ mod tests {
     /// The session keys of a master key and salt: the encryption key
     /// checked by the block it encrypts.
     fn kdf(key: &str, salt: &str, enc: &str, session_salt: &str, auth: &str) {
-        let k = derive(&[hex(key), hex(salt)].concat()).unwrap();
+        let k = derive(Suite::AesCm128Sha1_80, &[hex(key), hex(salt)].concat()).unwrap();
+        let Session::Cm { cipher, mac } = k.session else { panic!("not AES-CM") };
         let mut got = [0u8; 16].into();
-        k.cipher.encrypt_block(&mut got);
+        cipher.encrypt_block(&mut got);
         let mut want = [0u8; 16].into();
         Aes::new(&hex(enc)).unwrap().encrypt_block(&mut want);
         assert_eq!(got, want, "cipher key");
         assert_eq!(k.salt.to_vec(), hex(session_salt));
         let tag = |mac: Hmac<Sha1>| mac.chain_update(b"packet").finalize().into_bytes();
-        assert_eq!(tag(k.mac), tag(<Hmac<Sha1> as Mac>::new_from_slice(&hex(auth)).unwrap()), "auth key");
+        assert_eq!(tag(mac), tag(<Hmac<Sha1> as Mac>::new_from_slice(&hex(auth)).unwrap()), "auth key");
     }
 
     #[test]
@@ -795,7 +913,7 @@ mod tests {
             (Suite::AesCm256Sha1_80, 64, 10),
             (Suite::AesCm256Sha1_32, 64, 4),
         ] {
-            let master = new_master(suite.key_len());
+            let master = new_master(suite);
             let inline = base64(&master);
             assert_eq!(inline.len(), inline_len, "{suite:?}");
             let msg = format!("SIP/2.0 200 OK\r\n\r\nv=0\r\nm=audio 6000 RTP/SAVP 0\r\na=crypto:1 {} inline:{inline}\r\n", suite.name());
@@ -912,7 +1030,7 @@ mod tests {
         for kind in ["audio", "video"] {
             for good in SUITES {
                 for bad in SUITES {
-                    let key = new_master(good.key_len());
+                    let key = new_master(good);
                     let badk = bad_key(bad);
                     for bad_first in [true, false] {
                         let lines = if bad_first { [(bad.name(), &badk[..]), (good.name(), &key[..])] } else { [(good.name(), &key[..]), (bad.name(), &badk[..])] };
@@ -1070,5 +1188,74 @@ mod tests {
             assert!(warnings.is_empty());
             assert_eq!((m.rx.clone(), m.tx[0].as_ref().map(|s| s.tag)), ([RxSlot::default(), RxSlot::default()], Some(1)));
         }
+    }
+
+    /// libsrtp's AEAD packets for the RFC 7714 section 16 header and plaintext.
+    fn gcm_packet(suite: Suite, master: &str) -> (Context, Vec<u8>, Vec<u8>) {
+        let rtp = [hex("8040f17b8041f8d35501a0b2"), b"Gallia est omnis divisa in partes tres".to_vec()].concat();
+        (Context::new(suite, &hex(master)).unwrap(), rtp, vec![])
+    }
+
+    #[test]
+    fn aes_gcm_wire_vectors_of_libsrtp() {
+        let salt = "517569642070726f2071756f";
+        for (suite, key, want) in [
+            (Suite::AesGcm128, "000102030405060708090a0b0c0d0e0f", "8040f17b8041f8d35501a0b292cb0ecff0a0db188f7bff6b523933aacef8ae9585ed378a627836cb2d6a731d6c3490d925387db18c0661762d59e50ad553d241535a"),
+            (Suite::AesGcm256, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8040f17b8041f8d35501a0b2df5b1e1f065082d0567f12496f9de28ac7f237738c1577d4f1a9f1b89420cd94a57fec994be3e31c8ef3a25e1890b801251d3e1293c7"),
+        ] {
+            let master = format!("{key}{salt}");
+            let (mut tx, rtp, _) = gcm_packet(suite, &master);
+            let srtp = tx.protect(&rtp).unwrap();
+            assert_eq!(srtp, hex(want), "{suite:?}");
+            let mut rx = Context::new(suite, &hex(&master)).unwrap();
+            assert_eq!(rx.unprotect(&srtp).unwrap(), rtp);
+            // Tampered header, payload and tag; a truncated packet.
+            for i in [1, 14, srtp.len() - 1] {
+                let mut bad = srtp.clone();
+                bad[i] ^= 1;
+                assert!(Context::new(suite, &hex(&master)).unwrap().unprotect(&bad).is_none(), "byte {i}");
+            }
+            assert!(Context::new(suite, &hex(&master)).unwrap().unprotect(&srtp[..srtp.len() - 20]).is_none());
+            // A failed packet leaves the context where it was.
+            assert!(rx.unprotect(&srtp[..20]).is_none());
+        }
+    }
+
+    #[test]
+    fn aes_gcm_key_derivation_of_libsrtp() {
+        let k = derive(Suite::AesGcm128, &hex("000102030405060708090a0b0c0d0e0f517569642070726f2071756f")).unwrap();
+        assert_eq!(k.salt[..12], hex("52fa33dcddd7c677e513ce75")[..]);
+        let k = derive(Suite::AesGcm256, &hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f517569642070726f2071756f")).unwrap();
+        assert_eq!(k.salt[..12], hex("2df806deb9b0f9c4bcbbc9dd")[..]);
+    }
+
+    #[test]
+    fn aes_gcm_rolls_over_the_sequence_number() {
+        let master = [7u8; 28];
+        let (mut tx, mut rx) = (Context::new(Suite::AesGcm128, &master).unwrap(), Context::new(Suite::AesGcm128, &master).unwrap());
+        for seq in [65530u16, 65535, 0, 1, 2] {
+            let mut rtp = hex("8000000000000000aabbccdd");
+            rtp[2..4].copy_from_slice(&seq.to_be_bytes());
+            rtp.extend_from_slice(b"payload");
+            let srtp = tx.protect(&rtp).unwrap();
+            assert_eq!(srtp.len(), rtp.len() + 16);
+            assert_eq!(rx.unprotect(&srtp).unwrap(), rtp, "seq {seq}");
+        }
+    }
+
+    #[test]
+    fn aes_gcm_lines() {
+        let key = base64(&[5u8; 28]);
+        let msg = format!("SIP/2.0 200 OK\r\n\r\nv=0\r\nm=audio 6000 RTP/AVP 0\r\na=crypto:1 AEAD_AES_128_GCM inline:{key}\r\n");
+        let (audio, warnings) = remote(&msg, "audio");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(audio[0], rx(1, Suite::AesGcm128, &[5; 28], "AEAD_AES_128_GCM"));
+        // A 30-byte CM key is not one of GCM.
+        let msg = msg.replace(&key, &base64(&[5u8; 30]));
+        assert_eq!(remote(&msg, "audio").0[0], RxSlot::default());
+        let key = base64(&[5u8; 44]);
+        let msg = format!("SIP/2.0 200 OK\r\n\r\nv=0\r\nm=audio 6000 RTP/AVP 0\r\na=crypto:1 AEAD_AES_256_GCM inline:{key}\r\n");
+        assert_eq!(remote(&msg, "audio").0[0], rx(1, Suite::AesGcm256, &[5; 44], "AEAD_AES_256_GCM"));
+        assert_eq!(new_master(Suite::AesGcm256).len(), 44);
     }
 }
