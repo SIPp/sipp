@@ -45,6 +45,8 @@
 #define JLSRTP_AES_192_KEY_LENGTH           24  // bytes
 #define JLSRTP_AES_256_KEY_LENGTH           32  // bytes
 #define JLSRTP_SALTING_KEY_LENGTH           14  // bytes
+#define JLSRTP_GCM_SALTING_KEY_LENGTH 12        // bytes, RFC 7714
+#define JLSRTP_GCM_IV_LENGTH 12                 // bytes
 #define JLSRTP_AUTHENTICATION_KEY_LENGTH    20  // bytes
 
 #define JLSRTP_MAX_SEQUENCE_NUMBERS         65536
@@ -60,6 +62,7 @@
 
 #define JLSRTP_AUTHENTICATION_TAG_SIZE_SHA1_80  10  // bytes
 #define JLSRTP_AUTHENTICATION_TAG_SIZE_SHA1_32  4   // bytes
+#define JLSRTP_AUTHENTICATION_TAG_SIZE_GCM 16       // bytes, AEAD_AES_128_GCM and AEAD_AES_256_GCM
 
 static const std::string base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -83,6 +86,11 @@ public:
     int setKey(const unsigned char *key, size_t length);
     /* Whether the TLS library has AES-CTR for a key of length bytes */
     static bool hasCtr(size_t length);
+    /* Whether the TLS library has AES-GCM for a key of length bytes (16 or 32) */
+    static bool hasGcm(size_t length);
+    /* Keys the context for AES-GCM with key (once per key: a packet only sets its IV);
+     * encrypting or decrypting. Returns 1 on success. */
+    int setGcmKey(const unsigned char *key, size_t length, bool encrypt);
     /* AES-CTR of length bytes of in to out with key, from the counter
      * block iv. Returns 1 on success. */
     int ctr(const unsigned char *key, size_t key_length, const unsigned char *iv, const unsigned char *in,
@@ -108,22 +116,34 @@ typedef struct _AESState
     AESCipher cipher;                     // Cipher context
 } AESState;
 
-typedef enum _CipherType
-{
+typedef enum _CipherType {
     AES_CM_128,
     NULL_CIPHER,
-    AES_CM_192, // RFC 6188
-    AES_CM_256, // RFC 6188
+    AES_CM_192,  // RFC 6188
+    AES_CM_256,  // RFC 6188
+    AES_GCM_128, // RFC 7714
+    AES_GCM_256, // RFC 7714
     INVALID_CIPHER
 } CipherType;
 
-typedef enum _HashType
-{
+typedef enum _HashType {
     HMAC_SHA1_80,
     HMAC_SHA1_32,
     NULL_HASH,
+    GCM_TAG_128, // the 16-byte tag of AES-GCM, which has no HMAC (RFC 7714)
     INVALID_HASH
 } HashType;
+
+/* AES-GCM (RFC 7714): the cipher takes its own tag and an AEAD key of its own,
+ * a 96-bit salt and no authentication key */
+inline bool isGcmCipher(CipherType cipher)
+{
+    return cipher == AES_GCM_128 || cipher == AES_GCM_256;
+}
+inline size_t masterSaltLength(CipherType cipher)
+{
+    return isGcmCipher(cipher) ? JLSRTP_GCM_SALTING_KEY_LENGTH : JLSRTP_SALTING_KEY_LENGTH;
+}
 
 typedef struct _CryptoAttribute
 {
@@ -665,11 +685,13 @@ class JLSRTP
          * @param[in]   mks     Encoded RFC4568-compliant master key/salt value (for use in the context)
          * @param[in]   crypto_attrib   Crypto attribute whose master key/salt is to be decoded (PRIMARY_CRYPTO, SECONDARY_CRYPTO or ACTIVE_CRYPTO)
          * @param[in]   keyLength       Master key length in bytes the suite takes (0 for any AES key length)
+         * @param[in]   saltLength      Master salt length in bytes the suite takes (14, 12 for AES-GCM)
          *
          * @return  0   SUCCESS
-         * @return  -1  FAILURE (not a key of that length and a 14-byte salt)
+         * @return  -1  FAILURE (not a key of that length and a salt of that length)
          */
-        int decodeMasterKeySalt(std::string &mks, ActiveCrypto crypto_attrib = ACTIVE_CRYPTO, size_t keyLength = 0);
+        int decodeMasterKeySalt(std::string &mks, ActiveCrypto crypto_attrib = ACTIVE_CRYPTO, size_t keyLength = 0,
+                                size_t saltLength = JLSRTP_SALTING_KEY_LENGTH);
 
         /**
          * displayCryptoContext

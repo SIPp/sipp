@@ -126,6 +126,51 @@ int AESCipher::ctr(const unsigned char *key, size_t key_length, const unsigned c
            n == length;
 }
 
+static const EVP_CIPHER *aesGcmCipher(size_t keySize)
+{
+    switch (keySize) {
+#if !defined(USE_WOLFSSL) || defined(HAVE_AESGCM)
+    case JLSRTP_ENCRYPTION_KEY_LENGTH:
+        return EVP_aes_128_gcm();
+    case JLSRTP_AES_256_KEY_LENGTH:
+        return EVP_aes_256_gcm();
+#endif
+    default:
+        return nullptr;
+    }
+}
+
+bool AESCipher::hasGcm(size_t length)
+{
+    return aesGcmCipher(length) != nullptr;
+}
+
+/* The context takes the cipher and the key here, and the IV of each packet in
+ * the calls that encrypt and decrypt it: a key schedule and a GHASH key per
+ * packet otherwise. It is the context of one direction of one stream. */
+int AESCipher::setGcmKey(const unsigned char *key, size_t length, bool encrypt)
+{
+    const EVP_CIPHER *cipher = aesGcmCipher(length);
+
+    if (!cipher) {
+        return 0;
+    }
+    if (!ctx) {
+        ctx.reset(EVP_CIPHER_CTX_new());
+    }
+    /* the IV has the 12 bytes of AES-GCM's default */
+    return ctx && EVP_CipherInit_ex(ctx.get(), cipher, nullptr, key, nullptr, encrypt ? 1 : 0) == 1;
+}
+
+/* The salt of the key derivation: RFC 3711 has a 112-bit one. An AES-GCM master salt of
+ * 96 bits is padded with 16 zero bits at its end, as libsrtp does it (RFC 7714 leaves
+ * this to RFC 3711), and the derived session salt keeps its 96 bits. */
+static std::vector<unsigned char> kdfSalt(std::vector<unsigned char> salt)
+{
+    salt.resize(JLSRTP_SALTING_KEY_LENGTH);
+    return salt;
+}
+
 /* The master key length a cipher takes: RFC 6188 uses the AES key size, and
  * the NULL cipher keeps the 128-bit PRF of RFC 4568. */
 static size_t masterKeyLength(CipherType cipher)
@@ -134,6 +179,7 @@ static size_t masterKeyLength(CipherType cipher)
     case AES_CM_192:
         return JLSRTP_AES_192_KEY_LENGTH;
     case AES_CM_256:
+    case AES_GCM_256:
         return JLSRTP_AES_256_KEY_LENGTH;
     default:
         return JLSRTP_ENCRYPTION_KEY_LENGTH;
@@ -660,7 +706,7 @@ int JLSRTP::resetCipherState()
     unsigned int saltSize = 0;
 
     saltSize = _session_salt_key.size();
-    if (saltSize == JLSRTP_SALTING_KEY_LENGTH) {
+    if (saltSize == JLSRTP_SALTING_KEY_LENGTH || saltSize == JLSRTP_GCM_SALTING_KEY_LENGTH) {
         return 0;
     } else {
         return -1;
@@ -684,9 +730,8 @@ int JLSRTP::deriveSessionEncryptionKey()
         case PRIMARY_CRYPTO:
         {
             saltSize = _primary_crypto.master_salt.size();
-            assert(saltSize == JLSRTP_SALTING_KEY_LENGTH);
-            if (saltSize == JLSRTP_SALTING_KEY_LENGTH)
-            {
+            assert(saltSize == masterSaltLength(_primary_crypto.cipher_algorithm));
+            if (saltSize == masterSaltLength(_primary_crypto.cipher_algorithm)) {
                 input_vector.clear();
 
                 keyid_encryption.clear();
@@ -699,13 +744,12 @@ int JLSRTP::deriveSessionEncryptionKey()
                 keyid_encryption.push_back(0x00);
                 keyid_encryption.push_back(0x00);
 
-                xorVector(keyid_encryption, _primary_crypto.master_salt, input_vector);
+                std::vector<unsigned char> kdf_salt = kdfSalt(_primary_crypto.master_salt);
+                xorVector(keyid_encryption, kdf_salt, input_vector);
 
                 // As long as the master key (RFC 6188 section 3)
                 retVal = pseudorandomFunction(input_vector, 8 * _primary_crypto.master_key.size(), _session_enc_key);
-            }
-            else
-            {
+            } else {
                 retVal = -1;
             }
         }
@@ -714,9 +758,8 @@ int JLSRTP::deriveSessionEncryptionKey()
         case SECONDARY_CRYPTO:
         {
             saltSize = _secondary_crypto.master_salt.size();
-            assert(saltSize == JLSRTP_SALTING_KEY_LENGTH);
-            if (saltSize == JLSRTP_SALTING_KEY_LENGTH)
-            {
+            assert(saltSize == masterSaltLength(_secondary_crypto.cipher_algorithm));
+            if (saltSize == masterSaltLength(_secondary_crypto.cipher_algorithm)) {
                 input_vector.clear();
 
                 keyid_encryption.clear();
@@ -729,13 +772,12 @@ int JLSRTP::deriveSessionEncryptionKey()
                 keyid_encryption.push_back(0x00);
                 keyid_encryption.push_back(0x00);
 
-                xorVector(keyid_encryption, _secondary_crypto.master_salt, input_vector);
+                std::vector<unsigned char> kdf_salt = kdfSalt(_secondary_crypto.master_salt);
+                xorVector(keyid_encryption, kdf_salt, input_vector);
 
                 // As long as the master key (RFC 6188 section 3)
                 retVal = pseudorandomFunction(input_vector, 8 * _secondary_crypto.master_key.size(), _session_enc_key);
-            }
-            else
-            {
+            } else {
                 retVal = -1;
             }
         }
@@ -763,9 +805,8 @@ int JLSRTP::deriveSessionSaltingKey()
         case PRIMARY_CRYPTO:
         {
             saltSize = _primary_crypto.master_salt.size();
-            assert(saltSize == JLSRTP_SALTING_KEY_LENGTH);
-            if (saltSize == JLSRTP_SALTING_KEY_LENGTH)
-            {
+            assert(saltSize == masterSaltLength(_primary_crypto.cipher_algorithm));
+            if (saltSize == masterSaltLength(_primary_crypto.cipher_algorithm)) {
                 input_vector.clear();
 
                 keyid_salting.clear();
@@ -778,12 +819,11 @@ int JLSRTP::deriveSessionSaltingKey()
                 keyid_salting.push_back(0x00);
                 keyid_salting.push_back(0x00);
 
-               xorVector(keyid_salting, _primary_crypto.master_salt, input_vector);
+                std::vector<unsigned char> kdf_salt = kdfSalt(_primary_crypto.master_salt);
+                xorVector(keyid_salting, kdf_salt, input_vector);
 
-                retVal = pseudorandomFunction(input_vector, 112, _session_salt_key);
-            }
-            else
-            {
+                retVal = pseudorandomFunction(input_vector, 8 * saltSize, _session_salt_key);
+            } else {
                 retVal = -1;
             }
         }
@@ -792,9 +832,8 @@ int JLSRTP::deriveSessionSaltingKey()
         case SECONDARY_CRYPTO:
         {
             saltSize = _secondary_crypto.master_salt.size();
-            assert(saltSize == JLSRTP_SALTING_KEY_LENGTH);
-            if (saltSize == JLSRTP_SALTING_KEY_LENGTH)
-            {
+            assert(saltSize == masterSaltLength(_secondary_crypto.cipher_algorithm));
+            if (saltSize == masterSaltLength(_secondary_crypto.cipher_algorithm)) {
                 input_vector.clear();
 
                 keyid_salting.clear();
@@ -807,12 +846,11 @@ int JLSRTP::deriveSessionSaltingKey()
                 keyid_salting.push_back(0x00);
                 keyid_salting.push_back(0x00);
 
-               xorVector(keyid_salting, _secondary_crypto.master_salt, input_vector);
+                std::vector<unsigned char> kdf_salt = kdfSalt(_secondary_crypto.master_salt);
+                xorVector(keyid_salting, kdf_salt, input_vector);
 
-                retVal = pseudorandomFunction(input_vector, 112, _session_salt_key);
-            }
-            else
-            {
+                retVal = pseudorandomFunction(input_vector, 8 * saltSize, _session_salt_key);
+            } else {
                 retVal = -1;
             }
         }
@@ -835,14 +873,19 @@ int JLSRTP::deriveSessionAuthenticationKey()
     unsigned int saltSize = 0;
     int retVal = -1;
 
+    /* AES-GCM has no authentication key: its tag is the cipher's (RFC 7714) */
+    if (isGcmCipher(getCipherAlgorithm())) {
+        _session_auth_key.clear();
+        return 0;
+    }
+
     switch (_active_crypto)
     {
         case PRIMARY_CRYPTO:
         {
             saltSize = _primary_crypto.master_salt.size();
-            assert(saltSize == JLSRTP_SALTING_KEY_LENGTH);
-            if (saltSize == JLSRTP_SALTING_KEY_LENGTH)
-            {
+            assert(saltSize == masterSaltLength(_primary_crypto.cipher_algorithm));
+            if (saltSize == masterSaltLength(_primary_crypto.cipher_algorithm)) {
                 input_vector.clear();
 
                 keyid_authentication.clear();
@@ -855,12 +898,11 @@ int JLSRTP::deriveSessionAuthenticationKey()
                 keyid_authentication.push_back(0x00);
                 keyid_authentication.push_back(0x00);
 
-                xorVector(keyid_authentication, _primary_crypto.master_salt, input_vector);
+                std::vector<unsigned char> kdf_salt = kdfSalt(_primary_crypto.master_salt);
+                xorVector(keyid_authentication, kdf_salt, input_vector);
 
                 retVal = pseudorandomFunction(input_vector, 160, _session_auth_key);
-            }
-            else
-            {
+            } else {
                 retVal = -1;
             }
         }
@@ -869,9 +911,8 @@ int JLSRTP::deriveSessionAuthenticationKey()
         case SECONDARY_CRYPTO:
         {
             saltSize = _secondary_crypto.master_salt.size();
-            assert(saltSize == JLSRTP_SALTING_KEY_LENGTH);
-            if (saltSize == JLSRTP_SALTING_KEY_LENGTH)
-            {
+            assert(saltSize == masterSaltLength(_secondary_crypto.cipher_algorithm));
+            if (saltSize == masterSaltLength(_secondary_crypto.cipher_algorithm)) {
                 input_vector.clear();
 
                 keyid_authentication.clear();
@@ -884,12 +925,11 @@ int JLSRTP::deriveSessionAuthenticationKey()
                 keyid_authentication.push_back(0x00);
                 keyid_authentication.push_back(0x00);
 
-                xorVector(keyid_authentication, _secondary_crypto.master_salt, input_vector);
+                std::vector<unsigned char> kdf_salt = kdfSalt(_secondary_crypto.master_salt);
+                xorVector(keyid_authentication, kdf_salt, input_vector);
 
                 retVal = pseudorandomFunction(input_vector, 160, _session_auth_key);
-            }
-            else
-            {
+            } else {
                 retVal = -1;
             }
         }
@@ -1036,6 +1076,16 @@ int JLSRTP::selectCipherAlgorithm(CipherType cipherType, ActiveCrypto crypto_att
                 }
                 break;
 
+                case AES_GCM_128:
+                case AES_GCM_256: {
+                    if (AESCipher::hasGcm(masterKeyLength(cipherType)) && aesEcbCipher(masterKeyLength(cipherType))) {
+                        _primary_crypto.cipher_algorithm = cipherType;
+                        retVal = 0;
+                    } else {
+                        retVal = -1;
+                    }
+                } break;
+
                 case NULL_CIPHER:
                 {
                     _primary_crypto.cipher_algorithm = NULL_CIPHER;
@@ -1078,6 +1128,16 @@ int JLSRTP::selectCipherAlgorithm(CipherType cipherType, ActiveCrypto crypto_att
                 }
                 break;
 
+                case AES_GCM_128:
+                case AES_GCM_256: {
+                    if (AESCipher::hasGcm(masterKeyLength(cipherType)) && aesEcbCipher(masterKeyLength(cipherType))) {
+                        _secondary_crypto.cipher_algorithm = cipherType;
+                        retVal = 0;
+                    } else {
+                        retVal = -1;
+                    }
+                } break;
+
                 case NULL_CIPHER:
                 {
                     _secondary_crypto.cipher_algorithm = NULL_CIPHER;
@@ -1114,6 +1174,15 @@ int JLSRTP::selectCipherAlgorithm(CipherType cipherType, ActiveCrypto crypto_att
             retVal = -2;
         }
         break;
+    }
+
+    if (retVal == 0) {
+        /* AES-GCM has a 96-bit salt (RFC 7714), the others 112 */
+        CryptoAttribute &crypto = active_crypto == SECONDARY_CRYPTO ? _secondary_crypto : _primary_crypto;
+        if (crypto.master_salt.size() != masterSaltLength(crypto.cipher_algorithm)) {
+            crypto.master_salt.resize(masterSaltLength(crypto.cipher_algorithm));
+            crypto.n_s = crypto.master_salt.size();
+        }
     }
 
     return retVal;
@@ -1192,6 +1261,11 @@ int JLSRTP::selectHashAlgorithm(HashType hashType, ActiveCrypto crypto_attrib /*
                 }
                 break;
 
+                case GCM_TAG_128: {
+                    _primary_crypto.hmac_algorithm = GCM_TAG_128;
+                    retVal = 0;
+                } break;
+
                 default:
                 {
                     retVal = -1;
@@ -1219,6 +1293,11 @@ int JLSRTP::selectHashAlgorithm(HashType hashType, ActiveCrypto crypto_attrib /*
                 }
                 break;
 
+                case GCM_TAG_128: {
+                    _secondary_crypto.hmac_algorithm = GCM_TAG_128;
+                    retVal = 0;
+                } break;
+
                 default:
                 {
                     retVal = -1;
@@ -1241,6 +1320,10 @@ int JLSRTP::selectHashAlgorithm(HashType hashType, ActiveCrypto crypto_attrib /*
 int JLSRTP::getAuthenticationTagSize()
 {
     int retVal = -1;
+
+    if (isGcmCipher(getCipherAlgorithm())) {
+        return JLSRTP_AUTHENTICATION_TAG_SIZE_GCM;
+    }
 
     assert(!_session_auth_key.empty());
     if (!_session_auth_key.empty())
@@ -1462,6 +1545,15 @@ std::string JLSRTP::getCryptoSuite(ActiveCrypto crypto_attrib /*= ACTIVE_CRYPTO*
     const std::string& offered = (active_crypto == SECONDARY_CRYPTO) ? _secondary_crypto.offered_suite : _primary_crypto.offered_suite;
     if (!offered.empty()) {
         return offered;
+    }
+
+    switch ((active_crypto == SECONDARY_CRYPTO ? _secondary_crypto : _primary_crypto).cipher_algorithm) {
+    case AES_GCM_128:
+        return "AEAD_AES_128_GCM";
+    case AES_GCM_256:
+        return "AEAD_AES_256_GCM";
+    default:
+        break;
     }
 
     switch (active_crypto)
@@ -1721,7 +1813,8 @@ int JLSRTP::encodeMasterKeySalt(std::string &mks, ActiveCrypto crypto_attrib /*=
     return retVal;
 }
 
-int JLSRTP::decodeMasterKeySalt(std::string &mks, ActiveCrypto crypto_attrib /*= ACTIVE_CRYPTO*/, size_t keyLength /*= 0*/)
+int JLSRTP::decodeMasterKeySalt(std::string &mks, ActiveCrypto crypto_attrib /*= ACTIVE_CRYPTO*/,
+                                size_t keyLength /*= 0*/, size_t saltLength /*= JLSRTP_SALTING_KEY_LENGTH*/)
 {
     int retVal = -1;
     std::vector<unsigned char> concat;
@@ -1737,13 +1830,12 @@ int JLSRTP::decodeMasterKeySalt(std::string &mks, ActiveCrypto crypto_attrib /*=
         active_crypto = crypto_attrib;
     }
 
-    // The salt is 14 bytes in all suites, the AES key what comes before
+    // The salt is 14 bytes in the AES-CM suites and 12 in the AES-GCM ones, the AES key what comes before
     concat = base64Decode(mks);
-    if (concat.size() <= JLSRTP_SALTING_KEY_LENGTH)
-    {
+    if (concat.size() <= saltLength) {
         return -1;
     }
-    split_pos = concat.size() - JLSRTP_SALTING_KEY_LENGTH;
+    split_pos = concat.size() - saltLength;
     if (keyLength ? split_pos != keyLength :
         split_pos != JLSRTP_ENCRYPTION_KEY_LENGTH && split_pos != JLSRTP_AES_192_KEY_LENGTH && split_pos != JLSRTP_AES_256_KEY_LENGTH)
     {
@@ -2670,7 +2762,7 @@ TEST_P(JLSRTPRoundTrip, EncryptDecrypt)
     EXPECT_EQ(suite.inline_len, mks.size());
     EXPECT_EQ(suite.name, tx.getCryptoSuite());
 
-    ASSERT_EQ(0, rx.decodeMasterKeySalt(mks, PRIMARY_CRYPTO));
+    ASSERT_EQ(0, rx.decodeMasterKeySalt(mks, PRIMARY_CRYPTO, 0, masterSaltLength(suite.cipher)));
     ASSERT_EQ(0, rx.selectCipherAlgorithm(suite.cipher, PRIMARY_CRYPTO));
     ASSERT_EQ(0, rx.selectHashAlgorithm(suite.hash, PRIMARY_CRYPTO));
     EXPECT_EQ(tx.getMasterKey(PRIMARY_CRYPTO), rx.getMasterKey(PRIMARY_CRYPTO));
@@ -2715,13 +2807,34 @@ TEST_P(JLSRTPRoundTrip, EncryptDecrypt)
 }
 
 
-INSTANTIATE_TEST_SUITE_P(Suites, JLSRTPRoundTrip, ::testing::Values(
-    SrtpSuite{AES_CM_128, HMAC_SHA1_80, "AES_CM_128_HMAC_SHA1_80", 40, 10},
-    SrtpSuite{AES_CM_128, HMAC_SHA1_32, "AES_CM_128_HMAC_SHA1_32", 40, 4},
-    SrtpSuite{AES_CM_192, HMAC_SHA1_80, "AES_192_CM_HMAC_SHA1_80", 52, 10},
-    SrtpSuite{AES_CM_192, HMAC_SHA1_32, "AES_192_CM_HMAC_SHA1_32", 52, 4},
-    SrtpSuite{AES_CM_256, HMAC_SHA1_80, "AES_256_CM_HMAC_SHA1_80", 64, 10},
-    SrtpSuite{AES_CM_256, HMAC_SHA1_32, "AES_256_CM_HMAC_SHA1_32", 64, 4}));
+INSTANTIATE_TEST_SUITE_P(Suites, JLSRTPRoundTrip,
+                         ::testing::Values(SrtpSuite{AES_CM_128, HMAC_SHA1_80, "AES_CM_128_HMAC_SHA1_80", 40, 10},
+                                           SrtpSuite{AES_CM_128, HMAC_SHA1_32, "AES_CM_128_HMAC_SHA1_32", 40, 4},
+                                           SrtpSuite{AES_CM_192, HMAC_SHA1_80, "AES_192_CM_HMAC_SHA1_80", 52, 10},
+                                           SrtpSuite{AES_CM_192, HMAC_SHA1_32, "AES_192_CM_HMAC_SHA1_32", 52, 4},
+                                           SrtpSuite{AES_CM_256, HMAC_SHA1_80, "AES_256_CM_HMAC_SHA1_80", 64, 10},
+                                           SrtpSuite{AES_CM_256, HMAC_SHA1_32, "AES_256_CM_HMAC_SHA1_32", 64, 4},
+                                           SrtpSuite{AES_GCM_128, GCM_TAG_128, "AEAD_AES_128_GCM", 40, 16},
+                                           SrtpSuite{AES_GCM_256, GCM_TAG_128, "AEAD_AES_256_GCM", 60, 16}));
+
+// AEAD_AES_128_GCM and AEAD_AES_256_GCM (RFC 7714): the 96-bit master salt, padded with
+// 16 zero bits for the KDF, derives the keys of libsrtp (checked against it), and has none
+// for authentication
+TEST_F(JLSRTPTest, AesGcmKdf)
+{
+    JLSRTP s(0, "127.0.0.1", 0);
+    // key 00 01 .. 0f, salt "Quid pro quo" (RFC 7714 section 16)
+    derive(s, AES_GCM_128, "000102030405060708090a0b0c0d0e0f", "517569642070726f2071756f");
+    EXPECT_EQ(fromHex("b1bb5ee1803c7cb022c25343feb23261"), encKey(s));
+    EXPECT_EQ(fromHex("52fa33dcddd7c677e513ce75"), saltKey(s));
+    EXPECT_TRUE(authKey(s).empty());
+
+    JLSRTP s256(0, "127.0.0.1", 0);
+    derive(s256, AES_GCM_256, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+           "517569642070726f2071756f");
+    EXPECT_EQ(fromHex("55a897acc260e7906b03359810579a2d9fe41f1985acf2e07a9e4a6ac284d8e1"), encKey(s256));
+    EXPECT_EQ(fromHex("2df806deb9b0f9c4bcbbc9dd"), saltKey(s256));
+}
 
 // The key||salt of an a=crypto line: an AES key of 16, 24 or 32 bytes
 // (or of the length asked for) and a 14-byte salt, or nothing is decoded

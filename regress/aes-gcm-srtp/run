@@ -1,0 +1,29 @@
+#!/bin/sh
+# This regression test is a part of SIPp.
+# An AEAD_AES_128_GCM or AEAD_AES_256_GCM a=crypto line (RFC 7714) is
+# offered, answered and echoed: the SRTP packets are encrypted and
+# authenticated with the 12-byte salt and the 16-byte tag of AES-GCM.
+# The UAC exits with 253 if the echoed RTP does not match.
+. "`dirname "$0"`/../functions"; init
+
+fail=
+for bits in 128 256; do
+    sippbg -sf uas$bits.xml -i 127.0.0.1 -p 27680 -m 1 \
+        -min_rtp_port 27690 -max_rtp_port 27699 -timeout 10
+    uas=$pid
+    sippfg -sf uac$bits.xml -i 127.0.0.1 -p 27681 -m 1 \
+        -min_rtp_port 27700 -max_rtp_port 27709 \
+        127.0.0.1:27680 -timeout 10 >/dev/null 2>&1
+    status=$?
+    wait $uas
+    if test $status -ne 0; then
+        fail="AEAD_AES_${bits}_GCM: the UAC failed with $status"
+        break
+    fi
+done
+
+if test -n "$fail"; then
+    fail "$fail"
+else
+    ok
+fi

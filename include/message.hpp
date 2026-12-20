@@ -61,7 +61,7 @@ typedef enum {
     E_Message_Auto_Media_Port,
     E_Message_Media_IP_Type,
     E_Message_Call_Number,
-    E_Message_DynamicId,   // general usage, global, autoincrementing and wrapping counter
+    E_Message_DynamicId, // general usage, global, autoincrementing and wrapping counter
     E_Message_Call_ID,
     E_Message_CSEQ,
     E_Message_PID,
@@ -140,6 +140,14 @@ typedef enum {
     E_Message_CryptoSuiteAesCm256Sha1802Video,
     E_Message_CryptoSuiteAesCm256Sha1321Video,
     E_Message_CryptoSuiteAesCm256Sha1322Video,
+    E_Message_CryptoSuiteAesGcm1281Audio,
+    E_Message_CryptoSuiteAesGcm1282Audio,
+    E_Message_CryptoSuiteAesGcm1281Video,
+    E_Message_CryptoSuiteAesGcm1282Video,
+    E_Message_CryptoSuiteAesGcm2561Audio,
+    E_Message_CryptoSuiteAesGcm2562Audio,
+    E_Message_CryptoSuiteAesGcm2561Video,
+    E_Message_CryptoSuiteAesGcm2562Video,
 } MessageCompType;
 
 class SendingMessage

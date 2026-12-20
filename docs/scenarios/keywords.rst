@@ -192,11 +192,17 @@ Keyword list
   + ``aescm256sha132``: AES_256_CM_HMAC_SHA1_32 (:RFC:`6188`)
   + ``nullsha180``: NULL_HMAC_SHA1_80
   + ``nullsha132``: NULL_HMAC_SHA1_32
+  + ``aesgcm128_``: AEAD_AES_128_GCM (:RFC:`7714`)
+  + ``aesgcm256_``: AEAD_AES_256_GCM (:RFC:`7714`)
 
-  ``[cryptokeyparams<n><media>]`` has 40 base64 characters, 52 for an
-  AES_192_CM suite and 64 for an AES_256_CM one. After the key,
+  The AES-GCM suites have a 12-byte master salt, a 16-byte tag and no
+  HMAC; they are written ``[cryptosuiteaesgcm128_1audio]``, with the
+  underscore before ``<n>``. ``[cryptokeyparams<n><media>]`` has 40
+  base64 characters, 52 for an AES_192_CM suite, 64 for an AES_256_CM
+  one and 60 for AEAD_AES_256_GCM (AEAD_AES_128_GCM has 40). After the key,
   ``[ueaescm128sha180<n><media>]`` and ``[ueaescm128sha132<n><media>]``
   add ``UNENCRYPTED_SRTP`` to an AES_CM_128 line.
+  AES-GCM has no ``UNENCRYPTED_SRTP``.
 
 ``[field0-n file=<filename> line=<number>]``
 ============================================

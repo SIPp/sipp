@@ -576,15 +576,16 @@ void call::extract_rtp_remote_addr(const char* msg, std::string &audio_host, int
     video_host = sdp_media_remote(sdp, SDP_VIDEOPORT_PREFIX, video_port);
 }
 
-/* The SRTP crypto suites: those of RFC 4568, and AES_192_CM and AES_256_CM
- * of RFC 6188. NULL ones do not encrypt. */
+/* The SRTP crypto suites: those of RFC 4568, AES_192_CM and AES_256_CM
+ * of RFC 6188, and AEAD_AES_128_GCM and AEAD_AES_256_GCM of RFC 7714. NULL
+ * ones do not encrypt. */
 struct SrtpSuite {
     const char* name;
     CipherType cipher;
     HashType hash;
 };
 
-enum { AES128_80, AES128_32, NULL_80, NULL_32, AES192_80, AES192_32, AES256_80, AES256_32 };
+enum { AES128_80, AES128_32, NULL_80, NULL_32, AES192_80, AES192_32, AES256_80, AES256_32, GCM128, GCM256 };
 
 // clang-format off
 static const SrtpSuite srtp_suites[] = {
@@ -596,6 +597,8 @@ static const SrtpSuite srtp_suites[] = {
     {"AES_192_CM_HMAC_SHA1_32", AES_CM_192, HMAC_SHA1_32},
     {"AES_256_CM_HMAC_SHA1_80", AES_CM_256, HMAC_SHA1_80},
     {"AES_256_CM_HMAC_SHA1_32", AES_CM_256, HMAC_SHA1_32},
+    {"AEAD_AES_128_GCM", AES_GCM_128, GCM_TAG_128},
+    {"AEAD_AES_256_GCM", AES_GCM_256, GCM_TAG_128},
 };
 // clang-format on
 
@@ -658,11 +661,19 @@ static const SrtpKeyword srtp_keywords[] = {
     {E_Message_CryptoSuiteAesCm256Sha1802Video, SrtpKeyword::SUITE, true, SECONDARY_CRYPTO, &srtp_suites[AES256_80]},
     {E_Message_CryptoSuiteAesCm256Sha1321Video, SrtpKeyword::SUITE, true, PRIMARY_CRYPTO, &srtp_suites[AES256_32]},
     {E_Message_CryptoSuiteAesCm256Sha1322Video, SrtpKeyword::SUITE, true, SECONDARY_CRYPTO, &srtp_suites[AES256_32]},
+    {E_Message_CryptoSuiteAesGcm1281Audio, SrtpKeyword::SUITE, false, PRIMARY_CRYPTO, &srtp_suites[GCM128]},
+    {E_Message_CryptoSuiteAesGcm1282Audio, SrtpKeyword::SUITE, false, SECONDARY_CRYPTO, &srtp_suites[GCM128]},
+    {E_Message_CryptoSuiteAesGcm1281Video, SrtpKeyword::SUITE, true, PRIMARY_CRYPTO, &srtp_suites[GCM128]},
+    {E_Message_CryptoSuiteAesGcm1282Video, SrtpKeyword::SUITE, true, SECONDARY_CRYPTO, &srtp_suites[GCM128]},
+    {E_Message_CryptoSuiteAesGcm2561Audio, SrtpKeyword::SUITE, false, PRIMARY_CRYPTO, &srtp_suites[GCM256]},
+    {E_Message_CryptoSuiteAesGcm2562Audio, SrtpKeyword::SUITE, false, SECONDARY_CRYPTO, &srtp_suites[GCM256]},
+    {E_Message_CryptoSuiteAesGcm2561Video, SrtpKeyword::SUITE, true, PRIMARY_CRYPTO, &srtp_suites[GCM256]},
+    {E_Message_CryptoSuiteAesGcm2562Video, SrtpKeyword::SUITE, true, SECONDARY_CRYPTO, &srtp_suites[GCM256]},
 };
 
 static const SrtpKeyword *find_srtp_keyword(MessageCompType type)
 {
-    if (type < E_Message_CryptoTag1Audio || type > E_Message_CryptoSuiteAesCm256Sha1322Video) {
+    if (type < E_Message_CryptoTag1Audio || type > E_Message_CryptoSuiteAesGcm2562Video) {
         return nullptr;
     }
     return &srtp_keywords[type - E_Message_CryptoTag1Audio];
@@ -686,6 +697,8 @@ static void select_srtp_suite(JLSRTP &ctx, const char *name, bool unencrypted, A
     if (!suite) {
         return;
     }
+    /* AES-GCM has no UNENCRYPTED_SRTP (RFC 7714): its tag is the cipher's */
+    unencrypted = unencrypted && !isGcmCipher(suite->cipher);
     if (ctx.selectCipherAlgorithm(unencrypted ? NULL_CIPHER : suite->cipher, crypto) < 0) {
         ERROR("SRTP crypto suite %s is not supported by the TLS library SIPp is built with", name);
     }
@@ -694,19 +707,21 @@ static void select_srtp_suite(JLSRTP &ctx, const char *name, bool unencrypted, A
 
 /* Decodes the master key and salt of a received a=crypto line into ctx.
  * The RFC 6188 suites take a key of their AES key size, even without
- * encryption, the others (NULL ones too) a 128-bit key. Returns false,
- * with a warning, if it is not such a key and a 14-byte salt. */
+ * encryption, the others (NULL ones too) a 128-bit key; the AES-GCM
+ * suites of RFC 7714 a 12-byte salt, the others 14. Returns false, with
+ * a warning, if it is not such a key and salt. */
 static bool decode_srtp_key(JLSRTP& ctx, std::string& mks, const char* name, ActiveCrypto crypto)
 {
     const SrtpSuite *suite = find_srtp_suite(name);
-    size_t keyLength = !suite                        ? JLSRTP_ENCRYPTION_KEY_LENGTH
-                       : suite->cipher == AES_CM_192 ? JLSRTP_AES_192_KEY_LENGTH
-                       : suite->cipher == AES_CM_256 ? JLSRTP_AES_256_KEY_LENGTH
-                                                     : JLSRTP_ENCRYPTION_KEY_LENGTH;
+    size_t keyLength = !suite                                                        ? JLSRTP_ENCRYPTION_KEY_LENGTH
+                       : suite->cipher == AES_CM_192                                 ? JLSRTP_AES_192_KEY_LENGTH
+                       : suite->cipher == AES_CM_256 || suite->cipher == AES_GCM_256 ? JLSRTP_AES_256_KEY_LENGTH
+                                                                                     : JLSRTP_ENCRYPTION_KEY_LENGTH;
+    size_t saltLength = suite ? masterSaltLength(suite->cipher) : JLSRTP_SALTING_KEY_LENGTH;
 
-    if (ctx.decodeMasterKeySalt(mks, crypto, keyLength) < 0) {
-        WARNING("SRTP: ignoring the %s key %s: not a %zu-byte key and a 14-byte salt",
-                name, mks.c_str(), keyLength);
+    if (ctx.decodeMasterKeySalt(mks, crypto, keyLength, saltLength) < 0) {
+        WARNING("SRTP: ignoring the %s key %s: not a %zu-byte key and a %zu-byte salt", name, mks.c_str(), keyLength,
+                saltLength);
         return false;
     }
     return true;
@@ -6586,12 +6601,12 @@ TEST(srtp_sdp, keyword_table_follows_the_enum)
 {
     const int rows = sizeof(srtp_keywords) / sizeof(srtp_keywords[0]);
 
-    EXPECT_EQ(E_Message_CryptoSuiteAesCm256Sha1322Video - E_Message_CryptoTag1Audio + 1, rows);
+    EXPECT_EQ(E_Message_CryptoSuiteAesGcm2562Video - E_Message_CryptoTag1Audio + 1, rows);
     for (int i = 0; i < rows; i++) {
         EXPECT_EQ(E_Message_CryptoTag1Audio + i, srtp_keywords[i].type) << i;
     }
     EXPECT_EQ(nullptr, find_srtp_keyword(E_Message_RTPStream_Video_Port));
-    EXPECT_EQ(&srtp_keywords[rows - 1], find_srtp_keyword(E_Message_CryptoSuiteAesCm256Sha1322Video));
+    EXPECT_EQ(&srtp_keywords[rows - 1], find_srtp_keyword(E_Message_CryptoSuiteAesGcm2562Video));
 }
 
 TEST(srtp_sdp, rfc6188_keys_are_read_whole) {
@@ -6654,6 +6669,40 @@ TEST(srtp_sdp, received_key_of_its_suite_length) {
     EXPECT_FALSE(decode_srtp_key(rx, aes256, "AES_192_CM_HMAC_SHA1_80", SECONDARY_CRYPTO));
     EXPECT_FALSE(decode_srtp_key(rx, odd, "AES_CM_128_HMAC_SHA1_80", SECONDARY_CRYPTO));
     EXPECT_EQ(32U, rx.getMasterKey(SECONDARY_CRYPTO).size());
+}
+
+// The AES-GCM suites of RFC 7714 take a 12-byte salt after the key: 28 bytes of key and salt for
+// AEAD_AES_128_GCM, 44 for AEAD_AES_256_GCM
+TEST(srtp_sdp, received_aes_gcm_key)
+{
+    JLSRTP rx(0x12345678, "127.0.0.1", 0);
+    std::string gcm128 = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHA==";
+    std::string gcm256 = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKyw=";
+    std::string aes128 = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0e"; // 16 + 14 bytes
+
+    EXPECT_TRUE(decode_srtp_key(rx, gcm128, "AEAD_AES_128_GCM", PRIMARY_CRYPTO));
+    EXPECT_EQ(16U, rx.getMasterKey(PRIMARY_CRYPTO).size());
+    EXPECT_EQ(12U, rx.getMasterSalt(PRIMARY_CRYPTO).size());
+    EXPECT_TRUE(decode_srtp_key(rx, gcm256, "AEAD_AES_256_GCM", SECONDARY_CRYPTO));
+    EXPECT_EQ(32U, rx.getMasterKey(SECONDARY_CRYPTO).size());
+    EXPECT_EQ(12U, rx.getMasterSalt(SECONDARY_CRYPTO).size());
+
+    // a 14-byte salt is not an AES-GCM one, nor the other way around, nor the other AES key size
+    EXPECT_FALSE(decode_srtp_key(rx, aes128, "AEAD_AES_128_GCM", PRIMARY_CRYPTO));
+    EXPECT_FALSE(decode_srtp_key(rx, gcm128, "AES_CM_128_HMAC_SHA1_80", PRIMARY_CRYPTO));
+    EXPECT_FALSE(decode_srtp_key(rx, gcm128, "AEAD_AES_256_GCM", PRIMARY_CRYPTO));
+
+    select_srtp_suite(rx, "AEAD_AES_128_GCM", false, PRIMARY_CRYPTO);
+    EXPECT_EQ(AES_GCM_128, rx.getCipherAlgorithm(PRIMARY_CRYPTO));
+    EXPECT_EQ(GCM_TAG_128, rx.getHashAlgorithm(PRIMARY_CRYPTO));
+    EXPECT_EQ(12U, rx.getMasterSalt(PRIMARY_CRYPTO).size());
+    // there is no UNENCRYPTED_SRTP for AES-GCM: its cipher stays
+    select_srtp_suite(rx, "AEAD_AES_256_GCM", true, SECONDARY_CRYPTO);
+    EXPECT_EQ(AES_GCM_256, rx.getCipherAlgorithm(SECONDARY_CRYPTO));
+    EXPECT_EQ("AEAD_AES_256_GCM", rx.getCryptoSuite(SECONDARY_CRYPTO));
+    // a suite with a 14-byte salt takes its salt length back
+    select_srtp_suite(rx, "AES_CM_128_HMAC_SHA1_80", false, PRIMARY_CRYPTO);
+    EXPECT_EQ(14U, rx.getMasterSalt(PRIMARY_CRYPTO).size());
 }
 
 TEST(srtp_sdp, answer_takes_a_line_of_its_suite) {

@@ -89,6 +89,18 @@ private:
     unsigned long determineV(unsigned short SEQ) const;
     /* The IV of the packet of index i: -1 without a salting key */
     int computePacketIV(unsigned long long i, unsigned char iv[AES_BLOCK_SIZE]) const;
+    /* The IV of an AES-GCM packet of index i, the salt XOR 0 || SSRC || ROC || SEQ (RFC 7714
+     * section 8.1): -1 without a salting key */
+    int computeGcmIV(unsigned long long i, unsigned char iv[JLSRTP_GCM_IV_LENGTH]) const;
+    /* The AES-GCM context keyed with the stream's session key for this direction, set up
+     * once for the key and not for each packet; NULL if the library cannot */
+    EVP_CIPHER_CTX *gcmContext(bool encrypt);
+    /* AES-GCM (RFC 7714): encrypts the payload with the header as the associated data, and
+     * appends the tag; or checks the tag and decrypts. As the HMAC paths, which they replace. */
+    int gcmOutgoing(unsigned long v_s, unsigned short SEQ_s, const std::vector<unsigned char> &rtp_header,
+                    const std::vector<unsigned char> &rtp_payload, std::vector<unsigned char> &srtp_packet);
+    int gcmIncoming(unsigned long v_r, unsigned short SEQ_r, const std::vector<unsigned char> &srtp_packet,
+                    std::vector<unsigned char> &rtp_header, std::vector<unsigned char> &rtp_payload);
     /* AES-CM of length bytes of in to out from the IV, with the session key */
     void aesCm(const unsigned char iv[AES_BLOCK_SIZE], const unsigned char *in, unsigned char *out, size_t length);
     /* Appends length bytes of in, encrypted or decrypted from the IV, to
@@ -115,6 +127,10 @@ private:
     unsigned char _enc_key_length = 0;
     bool _salt_key_set = false;
     bool _auth_key_set = false;
+    unsigned char _salt_key_length = 0; // 14, or 12 for AES-GCM
+    AESCipher _gcm;
+    bool _gcm_keyed = false;   // _gcm has the session key
+    bool _gcm_encrypt = false; // for the direction of the last packet
     std::array<unsigned char, JLSRTP_SALTING_KEY_LENGTH> _salt_key = {};
     std::array<unsigned char, JLSRTP_AUTHENTICATION_KEY_LENGTH> _auth_key = {};
     HMACState _hmac;

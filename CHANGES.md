@@ -10,6 +10,11 @@ marked **Breaking**.
 
 ### Added
 
+- SRTP: the AEAD_AES_128_GCM and AEAD_AES_256_GCM suites of RFC 7714 for
+  `a=crypto` lines (`[cryptosuiteaesgcm128_1audio]`, `...256_2video` and so on):
+  a 12-byte master salt, the RTP header as associated data and a 16-byte
+  tag. The AES-GCM context is keyed once for the stream, not for each packet.
+  Checked against libsrtp's packets.
 - sipp-rs offers and accepts the X25519MLKEM768 post-quantum key
   exchange in TLS 1.3, first, as SIPp built with OpenSSL 3.5 or later
   does; it had only X25519, P-256 and P-384

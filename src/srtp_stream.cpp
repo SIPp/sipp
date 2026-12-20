@@ -87,9 +87,11 @@ SrtpStream &SrtpStream::operator=(const JLSRTP &from)
 
     /* The same SSRC and session keys = the same SRTP stream, played again (e.g. after a re-INVITE):
      * its SEQ goes on, so its ROC must go on too (RFC 3711 section 3.3.1) */
-    const bool same_stream = _ssrc == from._id.ssrc && _auth_key_set && _salt_key_set &&
-                             enc_key.size() == _enc_key_length && salt_key.size() == _salt_key.size() &&
-                             auth_key.size() == _auth_key.size() &&
+    /* AES-GCM has no authentication key: the stream has none either */
+    const bool gcm = active && isGcmCipher(active->cipher_algorithm);
+    const bool same_stream = _ssrc == from._id.ssrc && (gcm ? !_auth_key_set : _auth_key_set) && _salt_key_set &&
+                             enc_key.size() == _enc_key_length && salt_key.size() == _salt_key_length &&
+                             (gcm ? auth_key.empty() : auth_key.size() == _auth_key.size()) &&
                              std::equal(enc_key.begin(), enc_key.end(), _enc_key.begin()) &&
                              std::equal(salt_key.begin(), salt_key.end(), _salt_key.begin()) &&
                              std::equal(auth_key.begin(), auth_key.end(), _auth_key.begin());
@@ -112,10 +114,13 @@ SrtpStream &SrtpStream::operator=(const JLSRTP &from)
         !std::equal(_enc_key.begin(), _enc_key.begin() + enc_key_length, enc_key.begin())) {
         std::copy(enc_key.begin(), enc_key.begin() + enc_key_length, _enc_key.begin());
         _enc_key_length = enc_key_length;
+        _gcm_keyed = false;
     }
-    _salt_key_set = salt_key.size() == _salt_key.size();
+    _salt_key_set =
+        salt_key.size() == JLSRTP_SALTING_KEY_LENGTH || (gcm && salt_key.size() == JLSRTP_GCM_SALTING_KEY_LENGTH);
     if (_salt_key_set) {
         std::copy(salt_key.begin(), salt_key.end(), _salt_key.begin());
+        _salt_key_length = salt_key.size();
     }
     bool auth_key_set = auth_key.size() == _auth_key.size();
     if (auth_key_set != _auth_key_set ||
@@ -132,6 +137,9 @@ SrtpStream &SrtpStream::operator=(const JLSRTP &from)
 
 int SrtpStream::getAuthenticationTagSize() const
 {
+    if (isGcmCipher(_cipher)) {
+        return JLSRTP_AUTHENTICATION_TAG_SIZE_GCM;
+    }
     if (!_auth_key_set) {
         return -1;
     }
@@ -178,6 +186,128 @@ int SrtpStream::computePacketIV(unsigned long long i, unsigned char iv[AES_BLOCK
         iv[6 + b] ^= (i >> (56 - 8 * b)) & 0xFF; // bytes [6..13]
     }
     iv[14] = iv[15] = 0;
+
+    return 0;
+}
+
+int SrtpStream::computeGcmIV(unsigned long long i, unsigned char iv[JLSRTP_GCM_IV_LENGTH]) const
+{
+    if (!_salt_key_set || _salt_key_length != JLSRTP_GCM_SALTING_KEY_LENGTH) {
+        return -1;
+    }
+
+    memset(iv, 0, JLSRTP_GCM_IV_LENGTH);
+    for (int b = 0; b < 4; b++) {
+        iv[2 + b] = (_ssrc >> (24 - 8 * b)) & 0xFF; // bytes [2..5]
+    }
+    for (int b = 0; b < 6; b++) {
+        iv[6 + b] = (i >> (40 - 8 * b)) & 0xFF; // ROC and SEQ, the 48-bit packet index: bytes [6..11]
+    }
+    for (int b = 0; b < JLSRTP_GCM_IV_LENGTH; b++) {
+        iv[b] ^= _salt_key[b];
+    }
+
+    return 0;
+}
+
+EVP_CIPHER_CTX *SrtpStream::gcmContext(bool encrypt)
+{
+    if (!_gcm_keyed || _gcm_encrypt != encrypt) {
+        _gcm_keyed = _gcm.setGcmKey(_enc_key.data(), _enc_key_length, encrypt) == 1;
+        _gcm_encrypt = encrypt;
+    }
+    return _gcm_keyed ? _gcm.get() : nullptr;
+}
+
+int SrtpStream::gcmOutgoing(unsigned long v_s, unsigned short SEQ_s, const std::vector<unsigned char> &rtp_header,
+                            const std::vector<unsigned char> &rtp_payload, std::vector<unsigned char> &srtp_packet)
+{
+    static thread_local std::vector<unsigned char> packet;
+    unsigned char iv[JLSRTP_GCM_IV_LENGTH];
+    int n = 0;
+    int last = 0;
+
+    if (computeGcmIV((JLSRTP_MAX_SEQUENCE_NUMBERS * static_cast<unsigned long long>(v_s)) + SEQ_s, iv) != 0) {
+        return -3;
+    }
+    EVP_CIPHER_CTX *ctx = gcmContext(true);
+    if (!ctx || rtp_payload.empty()) {
+        return -1; // ENCRYPTION FAILURE
+    }
+    /* header, ciphertext, tag */
+    packet.assign(rtp_header.begin(), rtp_header.end());
+    packet.resize(rtp_header.size() + rtp_payload.size() + JLSRTP_AUTHENTICATION_TAG_SIZE_GCM);
+    unsigned char *out = packet.data() + rtp_header.size();
+    /* wolfSSL without WOLFSSL_AESGCM_STREAM gives the ciphertext in the final call, and none in the update */
+    if (EVP_EncryptInit_ex(ctx, nullptr, nullptr, nullptr, iv) != 1 ||
+        EVP_EncryptUpdate(ctx, nullptr, &n, rtp_header.data(), rtp_header.size()) != 1 ||
+        EVP_EncryptUpdate(ctx, out, &n, rtp_payload.data(), rtp_payload.size()) != 1 ||
+        EVP_EncryptFinal_ex(ctx, out + n, &last) != 1 || n + last != static_cast<int>(rtp_payload.size())) {
+        return -1;
+    }
+    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, JLSRTP_AUTHENTICATION_TAG_SIZE_GCM, out + rtp_payload.size()) !=
+        1) {
+        return -2; // issuing the tag fails
+    }
+    srtp_packet.assign(packet.begin(), packet.end());
+
+    // Update the ROC and s_l (RFC 3711 section 3.3.1)
+    _ROC = v_s;
+    _s_l = SEQ_s;
+    _s_l_set = true;
+
+    return 0;
+}
+
+int SrtpStream::gcmIncoming(unsigned long v_r, unsigned short SEQ_r, const std::vector<unsigned char> &srtp_packet,
+                            std::vector<unsigned char> &rtp_header, std::vector<unsigned char> &rtp_payload)
+{
+    unsigned char iv[JLSRTP_GCM_IV_LENGTH];
+    int n = 0;
+
+    // The header, the payload and the tag at the end of the packet
+    if (srtp_packet.size() < JLSRTP_AUTHENTICATION_TAG_SIZE_GCM) {
+        return -3;
+    }
+    if (_srtp_header_size == 0 || srtp_packet.size() < _srtp_header_size) {
+        return -4;
+    }
+    rtp_header.assign(srtp_packet.begin(), srtp_packet.begin() + _srtp_header_size);
+    if (_srtp_payload_size == 0 ||
+        srtp_packet.size() < _srtp_header_size + _srtp_payload_size + JLSRTP_AUTHENTICATION_TAG_SIZE_GCM) {
+        return -5;
+    }
+    const size_t payload_length = srtp_packet.size() - _srtp_header_size - JLSRTP_AUTHENTICATION_TAG_SIZE_GCM;
+
+    unsigned long long i_r = (JLSRTP_MAX_SEQUENCE_NUMBERS * static_cast<unsigned long long>(v_r)) + SEQ_r;
+    if (computeGcmIV(i_r, iv) != 0) {
+        return -7;
+    }
+    EVP_CIPHER_CTX *ctx = gcmContext(false);
+    if (!ctx) {
+        return -2;
+    }
+    unsigned char tag[JLSRTP_AUTHENTICATION_TAG_SIZE_GCM];
+    memcpy(tag, srtp_packet.data() + srtp_packet.size() - sizeof(tag), sizeof(tag));
+    rtp_payload.resize(payload_length);
+    if (EVP_DecryptInit_ex(ctx, nullptr, nullptr, nullptr, iv) != 1 ||
+        EVP_DecryptUpdate(ctx, nullptr, &n, srtp_packet.data(), _srtp_header_size) != 1 ||
+        EVP_DecryptUpdate(ctx, rtp_payload.data(), &n, srtp_packet.data() + _srtp_header_size, payload_length) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, sizeof(tag), tag) != 1) {
+        rtp_payload.clear();
+        return -2;
+    }
+    if (EVP_DecryptFinal_ex(ctx, rtp_payload.data() + n, &n) != 1) {
+        rtp_payload.clear();
+        return -1; // AUTHENTICATION FAILURE
+    }
+
+    // Update the ROC and s_l for a newer packet only (RFC 3711 section 3.3.1)
+    if (!_s_l_set || v_r > _ROC || (v_r == _ROC && SEQ_r > _s_l)) {
+        _ROC = v_r;
+        _s_l = SEQ_r;
+        _s_l_set = true;
+    }
 
     return 0;
 }
@@ -281,6 +411,10 @@ int SrtpStream::processOutgoingPacket(unsigned short SEQ_s, const std::vector<un
     unsigned long v_s = determineV(SEQ_s);
     unsigned long long i_s = (JLSRTP_MAX_SEQUENCE_NUMBERS * v_s) + SEQ_s;
 
+    if (isGcmCipher(_cipher)) {
+        return gcmOutgoing(v_s, SEQ_s, rtp_header, rtp_payload, srtp_packet);
+    }
+
     // Encrypt the payload (RFC 3711 section 4.1)
     if (computePacketIV(i_s, iv) != 0) {
         return -3;
@@ -318,6 +452,10 @@ int SrtpStream::processIncomingPacket(unsigned short SEQ_r, const std::vector<un
 
     rtp_header.clear();
     rtp_payload.clear();
+
+    if (isGcmCipher(_cipher)) {
+        return gcmIncoming(v_r, SEQ_r, srtp_packet, rtp_header, rtp_payload);
+    }
 
     // The tag at the end of the packet, the header and the payload
     if (tag_len < 0 || srtp_packet.size() < static_cast<size_t>(tag_len)) {
@@ -450,6 +588,131 @@ TEST(SrtpStream, Rollover)
     header[3] = 4;
     ASSERT_EQ(0, tx.processOutgoingPacket(4, header, payload, packets[4]));
     EXPECT_EQ(0, lossy.processIncomingPacket(4, packets[4], rx_header, rx_payload));
+}
+
+
+static std::vector<unsigned char> gcmHex(const char *s)
+{
+    std::vector<unsigned char> v;
+    for (; s[0] && s[1]; s += 2) {
+        v.push_back(static_cast<unsigned char>(std::stoi(std::string(s, 2), nullptr, 16)));
+    }
+    return v;
+}
+
+static void gcmKeys(JLSRTP &s, CipherType cipher, const char *key)
+{
+    std::vector<unsigned char> k = gcmHex(key);
+    std::vector<unsigned char> salt = gcmHex("517569642070726f2071756f"); // "Quid pro quo", RFC 7714 section 16
+    ASSERT_EQ(0, s.selectCipherAlgorithm(cipher, PRIMARY_CRYPTO));
+    ASSERT_EQ(0, s.selectHashAlgorithm(GCM_TAG_128, PRIMARY_CRYPTO));
+    s.setMasterKey(k, PRIMARY_CRYPTO);
+    s.setMasterSalt(salt, PRIMARY_CRYPTO);
+    s.setSrtpHeaderSize(12);
+    s.setSrtpPayloadSize(38);
+    ASSERT_EQ(0, s.deriveSessionEncryptionKey());
+    ASSERT_EQ(0, s.deriveSessionSaltingKey());
+    ASSERT_EQ(0, s.deriveSessionAuthenticationKey());
+}
+
+// AEAD_AES_128_GCM and AEAD_AES_256_GCM (RFC 7714): the packets of the RFC's example (section
+// 16), with its master key and salt, are those libsrtp protects; a packet is also
+// authenticated with its header, and with its ROC
+TEST(SrtpStream, AesGcm)
+{
+    struct {
+        CipherType cipher;
+        const char *key, *packet;
+    } suites[] = {
+        {AES_GCM_128, "000102030405060708090a0b0c0d0e0f",
+         "8040f17b8041f8d35501a0b292cb0ecff0a0db188f7bff6b523933aacef8ae9585ed378a627836cb2d6a731d6c3490d925387db18c06"
+         "61762d59e50ad553d241535a"},
+        {AES_GCM_256, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+         "8040f17b8041f8d35501a0b2df5b1e1f065082d0567f12496f9de28ac7f237738c1577d4f1a9f1b89420cd94a57fec994be3e31c8ef3a"
+         "25e1890b801251d3e1293c7"},
+    };
+    std::vector<unsigned char> header = gcmHex("8040f17b8041f8d35501a0b2");
+    std::vector<unsigned char> payload = gcmHex("47616c6c69612065737420"
+                                                "6f6d6e697320646976697361"
+                                                "20696e20706172746573207472"
+                                                "6573");
+
+    for (const auto &suite : suites) {
+        JLSRTP keys(0x5501a0b2, "127.0.0.1", 0);
+        SrtpStream tx;
+        SrtpStream rx;
+        std::vector<unsigned char> packet;
+        std::vector<unsigned char> rx_header;
+        std::vector<unsigned char> rx_payload;
+
+        gcmKeys(keys, suite.cipher, suite.key);
+        tx = keys;
+        rx = keys;
+        EXPECT_EQ(16, tx.getAuthenticationTagSize());
+        ASSERT_EQ(0, tx.processOutgoingPacket(0xf17b, header, payload, packet));
+        EXPECT_EQ(gcmHex(suite.packet), packet) << suite.key;
+        ASSERT_EQ(0, rx.processIncomingPacket(0xf17b, packet, rx_header, rx_payload));
+        EXPECT_EQ(header, rx_header);
+        EXPECT_EQ(payload, rx_payload);
+
+        // a changed header (the associated data), payload or tag, and a wrong ROC (the IV), do not authenticate
+        for (size_t at : {size_t(1), size_t(5), size_t(12), size_t(40), packet.size() - 1}) {
+            SrtpStream other;
+            std::vector<unsigned char> bad = packet;
+            bad[at] ^= 1;
+            other = keys;
+            EXPECT_EQ(-1, other.processIncomingPacket(0xf17b, bad, rx_header, rx_payload)) << at;
+            EXPECT_TRUE(rx_payload.empty());
+        }
+        SrtpStream wrong_roc;
+        wrong_roc = keys;
+        EXPECT_EQ(-1, wrong_roc.processIncomingPacket(0xf17c, packet, rx_header, rx_payload));
+        ASSERT_EQ(0, rx.processIncomingPacket(0xf17b, packet, rx_header, rx_payload)); // the stream goes on
+        EXPECT_EQ(payload, rx_payload);
+
+        // too short for the tag
+        std::vector<unsigned char> truncated(packet.begin(), packet.begin() + 20);
+        EXPECT_EQ(-5, rx.processIncomingPacket(0xf17b, truncated, rx_header, rx_payload));
+    }
+}
+
+// The packets after a sequence number rollover are protected with ROC 1, as with AES-CM
+TEST(SrtpStream, AesGcmRollover)
+{
+    JLSRTP keys(0x12345678, "127.0.0.1", 0);
+    SrtpStream tx;
+    SrtpStream rx;
+    std::vector<unsigned char> payload(160, 0x55);
+    std::vector<unsigned char> rx_header;
+    std::vector<unsigned char> rx_payload;
+
+    ASSERT_EQ(0, keys.selectCipherAlgorithm(AES_GCM_128, PRIMARY_CRYPTO));
+    ASSERT_EQ(0, keys.selectHashAlgorithm(GCM_TAG_128, PRIMARY_CRYPTO));
+    ASSERT_EQ(0, keys.generateMasterKey(PRIMARY_CRYPTO));
+    ASSERT_EQ(0, keys.generateMasterSalt(PRIMARY_CRYPTO));
+    keys.setSrtpPayloadSize(160);
+    ASSERT_EQ(0, keys.deriveSessionEncryptionKey());
+    ASSERT_EQ(0, keys.deriveSessionSaltingKey());
+    ASSERT_EQ(0, keys.deriveSessionAuthenticationKey());
+    tx = keys;
+    rx = keys;
+
+    std::vector<unsigned char> header = {0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x12, 0x34, 0x56, 0x78};
+    for (unsigned short seq : {65534, 65535, 0, 1}) {
+        std::vector<unsigned char> packet;
+        header[2] = seq >> 8;
+        header[3] = seq & 0xFF;
+        ASSERT_EQ(0, tx.processOutgoingPacket(seq, header, payload, packet));
+        ASSERT_EQ(0, rx.processIncomingPacket(seq, packet, rx_header, rx_payload)) << seq;
+        EXPECT_EQ(payload, rx_payload) << seq;
+    }
+    // the same keys played again keep the ROC: the stream goes on
+    rx = keys;
+    header[2] = 0;
+    header[3] = 2;
+    std::vector<unsigned char> packet;
+    ASSERT_EQ(0, tx.processOutgoingPacket(2, header, payload, packet));
+    EXPECT_EQ(0, rx.processIncomingPacket(2, packet, rx_header, rx_payload));
 }
 
 #endif // GTEST
