@@ -564,8 +564,11 @@ TEST(RtpProbe, the_payload_offset_follows_csrc_and_the_header_extension)
     EXPECT_EQ(rtpprobe_payload_offset(plain.data(), plain.size()), 12);
     std::vector<unsigned char> csrc(40, 0x82);
     EXPECT_EQ(rtpprobe_payload_offset(csrc.data(), csrc.size()), 20);
-    std::vector<unsigned char> ext(12, 0x90);
-    ext.insert(ext.end(), {0xBE, 0xDE, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0});
+    std::vector<unsigned char> ext(24, 0);
+    ext[0] = 0x90;
+    ext[12] = 0xBE;
+    ext[13] = 0xDE;
+    ext[15] = 0x02;
     EXPECT_EQ(rtpprobe_payload_offset(ext.data(), ext.size()), 12 + 4 + 8);
     std::vector<unsigned char> truncated(14, 0x90);
     EXPECT_EQ(rtpprobe_payload_offset(truncated.data(), truncated.size()), -1);
