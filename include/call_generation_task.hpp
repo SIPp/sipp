@@ -63,6 +63,10 @@ private:
     static bool ramping;
 
     static int rate_calls_to_open();
+
+#ifdef GTEST
+    friend class CallGenerationTaskTest;
+#endif
 };
 
 #endif

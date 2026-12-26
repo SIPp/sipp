@@ -256,7 +256,9 @@ void CallGenerationTask::set_rate(double new_rate)
         rate = 0;
     }
 
-    last_rate_change_time = getmilliseconds();
+    /* The clock rate_calls_to_open() subtracts it from: a newer reading
+     * would wrap the time since the change in the same pass. */
+    last_rate_change_time = clock_tick;
     calls_since_last_rate_change = 0;
 
     if(!open_calls_user_setting) {
@@ -331,3 +333,47 @@ void CallGenerationTask::free_user(int userId)
         }
     }
 }
+
+#ifdef GTEST
+#include "gtest/gtest.h"
+
+class CallGenerationTaskTest : public ::testing::Test
+{
+protected:
+    unsigned long saved_clock = clock_tick;
+    double saved_rate = rate;
+    int saved_period = rate_period_ms;
+    unsigned int saved_allowed = open_calls_allowed;
+
+    void TearDown() override
+    {
+        clock_tick = saved_clock;
+        rate = saved_rate;
+        rate_period_ms = saved_period;
+        open_calls_allowed = saved_allowed;
+        CallGenerationTask::last_rate_change_time = 0;
+        CallGenerationTask::calls_since_last_rate_change = 0;
+    }
+
+    static int calls_to_open()
+    {
+        return CallGenerationTask::rate_calls_to_open();
+    }
+};
+
+/* The clock moves on during a pass of the scheduler, but clock_tick
+ * stays: no time has passed since a rate change in the same pass. */
+TEST_F(CallGenerationTaskTest, rate_change_late_in_a_pass)
+{
+    update_clock_tick();
+    while (getmilliseconds() <= clock_tick) {
+        usleep(500);
+    }
+    rate_period_ms = 2000;
+    CallGenerationTask::set_rate(2);
+    EXPECT_EQ(0, calls_to_open());
+
+    clock_tick += 1000;
+    EXPECT_EQ(1, calls_to_open());
+}
+#endif // GTEST

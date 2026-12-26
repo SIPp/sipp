@@ -22,6 +22,12 @@ marked **Breaking**.
   1.3: it checks them, and a chain signed with them, and presents its
   own, with the key OpenSSL writes (seed alone or with the expanded key)
 
+### Fixed
+
+- A rate change (`-rate_increase`, or by hand) no longer stops new calls
+  for good when the clock moves on to the next millisecond just before it
+  (#1300, reported by sliceofsanta)
+
 ## [3.8.1] - 2026-12-16
 
 ### Added
