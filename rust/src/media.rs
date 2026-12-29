@@ -970,8 +970,8 @@ pub mod sdp {
     /// Where rtp_stream sends a kind of media (SIPp's
     /// extract_rtp_remote_addr()): the address and the port of the first
     /// m= line of the kind, or of the second one when the first has port
-    /// 0; None when neither has a port. The error of SIPp's when there is
-    /// no c= line for it.
+    /// 0; None when neither has a port. SIPp's warning when there is no
+    /// c= line for it.
     pub fn stream_remote(msg: &str, kind: &str) -> Result<Option<(String, u16)>, String> {
         let Some(body) = crate::sip::body_start(msg) else { return Ok(None) };
         // From the blank line, so that every line starts with '\n'.

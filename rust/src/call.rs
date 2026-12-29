@@ -1151,8 +1151,8 @@ impl Call {
 
     /// The peer's SDP: where its media go, its crypto lines, and the answer
     /// picking which of ours is in use; the warnings about its keys and
-    /// media, or SIPp's fatal error.
-    fn received_sdp(&mut self, env: &Env, kind: &Kind, raw: &str) -> Result<Vec<String>, String> {
+    /// media.
+    fn received_sdp(&mut self, env: &Env, kind: &Kind, raw: &str) -> Vec<String> {
         // As SIPp: an SDP body, or a multipart one with an SDP part, of a
         // Content-Length above 0, from all their values joined. Most
         // messages have none: their length first.
@@ -1182,9 +1182,17 @@ impl Call {
             let mut remotes = [None, None];
             if has_media {
                 // extract_rtp_remote_addr(): each stream to the c= line of
-                // its own media section, else the session one.
-                let audio = media::sdp::stream_remote(raw, "audio")?;
-                let video = media::sdp::stream_remote(raw, "video")?;
+                // its own media section, else the session one. One that
+                // has none is the peer's mistake: no such media.
+                if sip::body_start(raw).is_none() {
+                    warnings.push("extract_rtp_remote_addr: SDP message body not found".to_string());
+                }
+                let [audio, video] = ["audio", "video"].map(|kind| {
+                    media::sdp::stream_remote(raw, kind).unwrap_or_else(|w| {
+                        warnings.push(w);
+                        None
+                    })
+                });
                 if self.srtpctx.is_some() {
                     remotes = [audio.clone(), video.clone()];
                 }
@@ -1270,7 +1278,7 @@ impl Call {
                 }
             }
         }
-        Ok(warnings)
+        warnings
     }
 
     fn sent_sdp(&mut self, text: &str) {
@@ -2130,16 +2138,8 @@ impl Call {
             // its <recv>, an answer then being a new offer.
             if !sdp_done && !steps.get(self.idx).is_some_and(|s| s.ignoresdp) {
                 sdp_done = true;
-                match self.received_sdp(env, &kind, raw) {
-                    Ok(warnings) => {
-                        for w in warnings {
-                            env.log.warning(&w);
-                        }
-                    }
-                    Err(e) => {
-                        env.control.fatal = Some(e);
-                        return Outcome::Running;
-                    }
+                for w in self.received_sdp(env, &kind, raw) {
+                    env.log.warning(&w);
                 }
             }
             // Then an INVITE's CSeq, or a response's To tag, whatever step
@@ -2451,8 +2451,8 @@ impl Call {
                     }));
                 }
                 None => {
-                    env.control.fatal = Some("Couldn't find 'Proxy-Authenticate' or 'WWW-Authenticate' in 401 or 407!".into());
-                    return Outcome::Running;
+                    env.log.warning("Couldn't find 'Proxy-Authenticate' or 'WWW-Authenticate' in 401 or 407!");
+                    return self.failed(Fail::CallRejected);
                 }
             }
         }
