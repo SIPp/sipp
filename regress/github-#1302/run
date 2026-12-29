@@ -1,0 +1,62 @@
+#!/bin/sh
+# This regression test is a part of SIPp.
+# A 401 without a challenge, or with one that can't be answered, and an SDP
+# without a c= line, affect only their own call, not the run.
+. "`dirname "$0"`/../functions"; init
+
+# The registrar: the first call gets a 401 without a challenge, the second
+# one with an unknown algorithm, the third a good one. A request with
+# credentials gets 200, a second request without credentials 403.
+perl -e '
+    use Socket;
+    socket(S, PF_INET, SOCK_DGRAM, 17) or die $!;
+    bind(S, pack_sockaddr_in(29520, inet_aton("127.0.0.1"))) or die $!;
+    $SIG{ALRM} = sub { exit };
+    alarm(20);
+    while ($from = recv(S, $m, 65535, 0)) {
+        ($id) = $m =~ /^Call-ID: *(\S+)/mi;
+        $n{$id} = ++$calls unless $n{$id};
+        $status = "401 Unauthorized";
+        $extra = "";
+        if ($m =~ /^Authorization:/mi) {
+            $status = "200 OK";
+        } elsif ($m =~ /^CSeq: *2/mi) {
+            $status = "403 Forbidden";
+        } elsif ($n{$id} > 1) {
+            $algorithm = $n{$id} == 2 ? "SHA3" : "MD5";
+            $extra = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", "
+                . "algorithm=$algorithm\r\n";
+        }
+        $hdrs = join("", $m =~ /^((?:Via|From|To|Call-ID|CSeq):.*\n)/mgi);
+        send(S, "SIP/2.0 $status\r\n$hdrs${extra}Content-Length: 0\r\n\r\n",
+            0, $from);
+    }' &
+sleep 0.5
+sippfg -sf register.xml -i 127.0.0.1 -p 29521 -r 5 -m 3 127.0.0.1:29520 \
+    -timeout 10 -timeout_error >register.log 2>&1
+status=$?
+test $status -eq 1 || fail "status $status instead of 1 (some calls failed)"
+grep -q 'Successful call *|[^|]*| *1 *$' register.log ||
+    fail "the call with a good challenge failed"
+
+# An INVITE whose SDP has no c= line: the UAS stays.
+sippbg -sf ../../sipp_scenarios/pfca_uas_audio_crypto_simple_aescm128sha180.xml \
+    -i 127.0.0.1 -p 29522
+uas=$pid
+perl -e '
+    use Socket;
+    socket(S, PF_INET, SOCK_DGRAM, 17) or die $!;
+    $sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+        . "m=audio 6000 RTP/SAVP 0\r\n";
+    send(S, "INVITE sip:x\@127.0.0.1 SIP/2.0\r\n"
+        . "Via: SIP/2.0/UDP 127.0.0.1:29523;branch=z9hG4bK1\r\n"
+        . "From: <sip:y\@127.0.0.1>;tag=1\r\nTo: <sip:x\@127.0.0.1>\r\n"
+        . "Call-ID: no-connection\r\nCSeq: 1 INVITE\r\n"
+        . "Contact: <sip:y\@127.0.0.1:29523>\r\n"
+        . "Content-Type: application/sdp\r\nContent-Length: "
+        . length($sdp) . "\r\n\r\n$sdp", 0,
+        pack_sockaddr_in(29522, inet_aton("127.0.0.1"))) or die $!;
+' || fail "could not send"
+sleep 0.5
+/bin/kill -0 $uas 2>/dev/null || fail "the UAS exited"
+ok

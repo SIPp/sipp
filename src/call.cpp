@@ -556,7 +556,9 @@ static std::string sdp_media_remote(std::string_view sdp, std::string_view prefi
     bool ipv6;
     std::string host = sdp_media_connection(sdp, section, ipv6);
     if (host.empty()) {
-        ERROR("extract_rtp_remote_addr: no c= line for %s in SDP message body", prefix.data() + 1);
+        /* the peer's mistake: this call has no media, the others go on */
+        WARNING("extract_rtp_remote_addr: no c= line for %s in SDP message body", prefix.data() + 1);
+        port = 0;
     }
     return host;
 }
@@ -567,7 +569,9 @@ void call::extract_rtp_remote_addr(const char* msg, std::string &audio_host, int
     /* Look for start of message body */
     const char *search = strstr(msg, "\r\n\r\n");
     if (!search) {
-        ERROR("extract_rtp_remote_addr: SDP message body not found");
+        WARNING("extract_rtp_remote_addr: SDP message body not found");
+        audio_port = video_port = 0;
+        return;
     }
     /* Point to the blank line before the body, so every SDP line starts with '\n'. */
     const std::string_view sdp(search + 2);
@@ -3528,11 +3532,15 @@ std::string call::buildSendingMessage(SendingMessage *src, int P_index, char *sc
                               body == std::string::npos ? "" : out.c_str() + body + 4,
                               auth.dialog_authentication.c_str(), my_aka_OP, my_aka_AMF, my_aka_K,
                               auth.next_nonce_count++, credentials)) {
-            ERROR("%s", credentials.c_str());
+            /* a challenge that can't be answered fails this call, not the
+             * whole run: send the request without credentials */
+            WARNING("%s", credentials.c_str());
+            const bool line = !out.compare(auth_marker + auth_marker_len, 2, "\r\n");
+            out.erase(auth_marker, auth_marker_len + (line ? 2 : 0));
+        } else {
+            result += credentials;
+            out.replace(auth_marker, auth_marker_len, result);
         }
-        result += credentials;
-
-        out.replace(auth_marker, auth_marker_len, result);
     }
 
     if (out.size() > max_len) {
@@ -4676,7 +4684,8 @@ bool call::process_incoming(const char* msg, const struct sockaddr_storage* src,
             auth = get_header_content(msg, "WWW-Authenticate:");
         }
         if (auth.empty()) {
-            ERROR("Couldn't find 'Proxy-Authenticate' or 'WWW-Authenticate' in 401 or 407!");
+            WARNING("Couldn't find 'Proxy-Authenticate' or 'WWW-Authenticate' in 401 or 407!");
+            return rejectCall();
         }
         call_cold &c = cold();
         c.dialog_authentication = selectAuthChallenge(auth.view());
