@@ -720,7 +720,11 @@ impl Template {
             }
         }
         if let Some(args) = auth_user_pass {
-            *out = out.replace(AUTH_MARK, &authorization(out, c, &args));
+            *out = match authorization(out, c, &args) {
+                Some(header) => out.replace(AUTH_MARK, &header),
+                // Without its line, which would end the headers.
+                None => out.replace(&format!("\r\n{AUTH_MARK}\r\n"), "\r\n").replace(AUTH_MARK, ""),
+            };
         }
     }
 }
@@ -798,21 +802,22 @@ fn render_parts(parts: &[Part], c: &Ctx, text: &mut String, start: usize, droppe
 }
 
 /// The Authorization (401) or Proxy-Authorization (407) header for the
-/// message around it, as createSendingMessage() builds it.
-fn authorization(msg: &str, c: &Ctx, args: &AuthArgs) -> String {
+/// message around it, as createSendingMessage() builds it. None, with a
+/// warning, for a challenge that can't be answered: the message is sent
+/// without credentials.
+fn authorization(msg: &str, c: &Ctx, args: &AuthArgs) -> Option<String> {
     let (user, pass) = (args.user.as_str(), args.pass.as_str());
     let Some(a) = c.auth else {
-        return String::new();
+        return Some(String::new());
     };
     let method = msg.split(' ').next().unwrap_or("");
     let body = msg.find("\r\n\r\n").map_or("", |e| &msg[e + 4..]);
     let name = if a.code == 401 { "Authorization" } else { "Proxy-Authorization" };
     match crate::auth::credentials(user, pass, method, &a.uri, body, &a.challenge, a.nonce_count, &a.cnonce, args.aka.as_ref()) {
-        Ok(creds) => format!("{name}: {creds}"),
-        // SIPp's ERROR(): the message is not sent.
+        Ok(creds) => Some(format!("{name}: {creds}")),
         Err(e) => {
-            crate::log::defer_fatal(e);
-            String::new()
+            crate::log::defer_warning(e);
+            None
         }
     }
 }
@@ -1268,6 +1273,15 @@ mod tests {
             let creds = sip::header(&msg, "Proxy-Authorization").expect("credentials");
             assert!(creds.starts_with("Digest username=\"alice\",realm=\"r\""), "{creds}");
             assert!(crate::auth::verify("alice", "s3cret", "REGISTER", creds, "").unwrap());
+        }
+        // A challenge that can't be answered: no credentials, nor a blank
+        // line in their place, and the run goes on.
+        let auth = AuthCtx { challenge: r#"Digest realm="r", nonce="n", algorithm=SHA3"#.into(), cnonce: String::new(), uri: String::new(), user: String::new(), pass: String::new(), ..auth };
+        let ctx = Ctx { auth: Some(&auth), ..ctx };
+        for (end, sent) in [("\nContent-Length: 0", "\r\nContent-Length: 0"), ("", "")] {
+            let t = Template::parse(&format!("REGISTER sip:r SIP/2.0\nX: 1\n[authentication]{end}"), &keys()).unwrap();
+            assert_eq!(t.render(&ctx), format!("REGISTER sip:r SIP/2.0\r\nX: 1{sent}\r\n\r\n"));
+            assert_eq!(crate::log::take_deferred_fatal(), None);
         }
     }
 

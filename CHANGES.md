@@ -27,6 +27,10 @@ marked **Breaking**.
 - A rate change (`-rate_increase`, or by hand) no longer stops new calls
   for good when the clock moves on to the next millisecond just before it
   (#1300, reported by sliceofsanta)
+- sipp-rs: a 401 or 407 without a challenge fails its call (exit status 1
+  instead of 255), a challenge that can't be answered leaves the request
+  without credentials, and an SDP without a `c=` line leaves the call
+  without media, each with a warning; they ended the run (#1302)
 
 ## [3.8.1] - 2026-12-16
 
