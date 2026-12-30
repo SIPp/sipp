@@ -24,10 +24,10 @@ jobs:
   linux:
     runs-on: ubuntu-26.04
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@v2.9.3
       with:
         workspaces: rust
     - name: installdeps
@@ -39,7 +39,7 @@ jobs:
       timeout-minutes: 10
       # release: the binary it tests is the artifact
       run: cargo test --workspace --release --locked --no-fail-fast
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: sipp-rs
         path: rust/target/release/sipp-rs
@@ -54,10 +54,10 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@v2.9.3
       with:
         workspaces: rust
     - name: test
@@ -76,7 +76,7 @@ jobs:
       AR_x86_64_pc_windows_gnullvm: llvm-ar
       CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS: -C target-feature=+crt-static -C link-arg=-Wno-unused-command-line-argument
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
     - name: llvm-mingw
@@ -87,13 +87,13 @@ jobs:
         "$env:RUNNER_TEMP\$env:LLVM_MINGW\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
     - name: target
       run: rustup target add $env:CARGO_BUILD_TARGET
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@v2.9.3
       with:
         workspaces: rust
     - name: test
       timeout-minutes: 10
       run: cargo test --workspace --release --locked --no-fail-fast
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: sipp-rs.exe
         path: rust/target/x86_64-pc-windows-gnullvm/release/sipp-rs.exe
