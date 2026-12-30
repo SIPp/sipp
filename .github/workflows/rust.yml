@@ -18,11 +18,15 @@ defaults:
   run:
     working-directory: rust
 
+permissions: {}
+
 jobs:
   linux:
     runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - uses: Swatinem/rust-cache@v2
       with:
         workspaces: rust
@@ -51,6 +55,8 @@ jobs:
     runs-on: macos-latest
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - uses: Swatinem/rust-cache@v2
       with:
         workspaces: rust
@@ -71,6 +77,8 @@ jobs:
       CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS: -C target-feature=+crt-static -C link-arg=-Wno-unused-command-line-argument
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: llvm-mingw
       working-directory: ${{ runner.temp }}
       run: |
