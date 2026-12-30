@@ -21,7 +21,7 @@ jobs:
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
     - name: prepare
@@ -39,7 +39,7 @@ jobs:
         export CC_${TARGET//-/_}=musl-gcc
         cargo build --release --locked --target $TARGET
         cp target/$TARGET/release/sipp-rs ../sipp-rs-linux-${{ matrix.arch }}
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: static-${{ matrix.arch }}
         path: |
@@ -54,7 +54,7 @@ jobs:
     env:
       LLVM_MINGW: llvm-mingw-20260922-ucrt-ubuntu-22.04-x86_64
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
     - name: build
@@ -64,7 +64,7 @@ jobs:
         rustup target add x86_64-pc-windows-gnullvm
         LLVM_MINGW=$RUNNER_TEMP/$LLVM_MINGW rust/windows.sh --locked
         cp rust/target/x86_64-pc-windows-gnullvm/release/sipp-rs.exe .
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: windows-x86_64
         path: sipp-rs.exe
@@ -72,24 +72,24 @@ jobs:
   docker:
     runs-on: ubuntu-26.04
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
         submodules: true
-    - uses: docker/setup-qemu-action@v4
-    - uses: docker/setup-buildx-action@v4
-    - uses: docker/login-action@v4
+    - uses: docker/setup-qemu-action@v4.4.0
+    - uses: docker/setup-buildx-action@v4.4.1
+    - uses: docker/login-action@v4.8.0
       with:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_TOKEN }}
     - id: meta
-      uses: docker/metadata-action@v6
+      uses: docker/metadata-action@v6.2.0
       with:
         images: sipp/sipp
         tags: |
           type=semver,pattern={{version}}
           type=semver,pattern={{major}}.{{minor}}
-    - uses: docker/build-push-action@v7
+    - uses: docker/build-push-action@v7.4.0
       with:
         context: .
         file: docker/Dockerfile
@@ -104,10 +104,10 @@ jobs:
     permissions:
       contents: write
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
-    - uses: actions/download-artifact@v8
+    - uses: actions/download-artifact@v8.0.2
       with:
         merge-multiple: true
     - name: Set version
@@ -125,7 +125,7 @@ jobs:
               --owner=0 --group=0 --null --files-from=- \
               --numeric-owner -zcf sipp-$VERSION.tar.gz \
               sipp.1 version.h
-    - uses: ncipollo/release-action@v1
+    - uses: ncipollo/release-action@v1.21.0
       with:
         generateReleaseNotes: true
         artifacts: "sipp-*.tar.gz,sipp,sipp-linux-*,sipp-rs-linux-*,sipp-rs.exe"

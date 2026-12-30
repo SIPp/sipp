@@ -25,13 +25,13 @@ jobs:
     runs-on: ubuntu-26.04
     if: github.repository == 'SIPp/sipp'
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
     - run: sudo apt update
     - run: sudo apt-get install --yes build-essential cmake libpcap-dev openssl libssl-dev libgsl-dev libsctp-dev libncurses-dev libncurses6 libgtest-dev libpugixml-dev
     - run:  cmake . -DUSE_GSL=1 -DUSE_PCAP=1 -DUSE_SCTP=1 -DUSE_SYSTEM_GTEST=ON -DUSE_SYSTEM_PUGIXML=ON
-    - uses: vapier/coverity-scan-action@v1
+    - uses: vapier/coverity-scan-action@v1.10.0
       with:
         email: ${{ secrets.COVERITY_SCAN_EMAIL }}
         token: ${{ secrets.COVERITY_SCAN_TOKEN }}
