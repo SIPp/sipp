@@ -11,6 +11,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions: {}
+
 jobs:
   lint:
 
@@ -19,6 +21,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
+        persist-credentials: false
         fetch-depth: 2
     - name: lint
       run: ./validate-src.sh
@@ -40,6 +43,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: prepare
       run: git submodule update --init
     - name: installdeps
@@ -58,6 +63,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: installdeps
       run: sudo apt-get update && sudo apt-get install --yes build-essential cmake libpcap-dev openssl libssl-dev libgsl-dev libsctp-dev liblua5.4-dev libncurses-dev libncurses6 libgtest-dev libpugixml-dev python3-websockets
     - name: build
@@ -80,6 +87,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: prepare
       run: |
         git submodule update --init
@@ -94,6 +103,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: prepare
       run: git submodule update --init
     - name: build-static
@@ -107,6 +118,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: prepare
       run: git submodule update --init
     - name: build-wolfssl

@@ -5,6 +5,8 @@ on:
     tags:
     - '*'
 
+permissions: {}
+
 jobs:
   # Static sipp and sipp-rs, each built on its own architecture.
   static:
@@ -20,6 +22,8 @@ jobs:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: prepare
       run: |
         git submodule update --init
@@ -51,6 +55,8 @@ jobs:
       LLVM_MINGW: llvm-mingw-20260922-ucrt-ubuntu-22.04-x86_64
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: build
       run: |
         curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20260922/$LLVM_MINGW.tar.xz | \
@@ -68,6 +74,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
+        persist-credentials: false
         submodules: true
     - uses: docker/setup-qemu-action@v4
     - uses: docker/setup-buildx-action@v4
@@ -98,6 +105,8 @@ jobs:
       contents: write
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - uses: actions/download-artifact@v8
       with:
         merge-multiple: true
