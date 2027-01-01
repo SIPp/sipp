@@ -1,0 +1,67 @@
+#!/bin/sh
+# This regression test is a part of SIPp.
+# -rtp_shared_port has the RTP of all calls on one port for audio and one
+# for video. Each call stamps its own tag on what it sends, and the echo
+# must come back to it: from ports of the peer's own for each call, by
+# their address, and from a peer that has one port too, by the SSRC, which
+# the SDP gives the peer. Without it in the SDP, the peer drops the RTP.
+. "`dirname "$0"`/../functions"; init
+
+calls=5
+
+# run_calls <expected UAC status> <UAC scenario> <options of the UAS>...
+run_calls() {
+    expected=$1 uac=$2
+    shift 2
+    rm -f rtt.csv tags.csv uac.msg uas.err
+    sippbg -sf uas.xml -i 127.0.0.1 -p 33042 -m $calls "$@" \
+        -min_rtp_port 33100 -max_rtp_port 33199 -timeout 10 \
+        -trace_probe_tags -probe_tags_file tags.csv \
+        -trace_err -error_file uas.err
+    sippfg -sf $uac -i 127.0.0.1 -p 33043 -m $calls -l $calls -r 50 \
+        -rtp_shared_port -min_rtp_port 33200 -max_rtp_port 33299 \
+        -audiotolerance 0.5 -videotolerance 0.6 -trace_rtp_rtt -rtp_rtt_file rtt.csv -rtp_rtt_interval 0 \
+        -trace_msg -message_file uac.msg \
+        127.0.0.1:33042 -timeout 10 -timeout_error >/dev/null 2>&1
+    status=$?
+    wait
+    if test $status -ne $expected; then
+        fail "$uac against a UAS with '$*': UAC exited $status, not $expected"
+    fi
+}
+
+# each_echoed <what>: each stream got its own echoes, and the UAS saw one
+# tag in each, a different one for each stream
+each_echoed() {
+    result=`awk -F';' -v streams=$((2 * calls)) '
+        FNR == 1 { next }
+        FILENAME == "rtt.csv" { rows++; if ($6 == 0 || $5 - $6 > 2) bad = "call " $2 " " $3 " matched " $6 " of " $5; sent[$15] = 1 }
+        FILENAME == "tags.csv" { if (!($4 in sent) || $4 in seen) bad = "call " $2 " " $3 " echoed tag " $4; seen[$4] = 1; tags++ }
+        END {
+            if (bad) print bad
+            else if (rows != streams || tags != streams) print rows + 0 " streams sent, " tags + 0 " echoed"
+            else print "ok"
+        }' rtt.csv tags.csv 2>&1`
+    test "$result" = ok || fail "$1: $result"
+}
+
+# ports <media>: how many ports the UAC's offers had for it
+ports() {
+    awk -v media="m=$1" '/^INVITE / { ours = 1 } /^SIP\/2.0 / { ours = 0 } ours && $1 == media { print $2 }' uac.msg |
+        sort -u | tr '\n' ' '
+}
+
+run_calls 0 uac.xml
+each_echoed "a UAS with a port per call"
+test "`ports audio`" = "33200 " || fail "audio ports: `ports audio`"
+test "`ports video`" = "33202 " || fail "video ports: `ports video`"
+
+run_calls 0 uac.xml -rtp_shared_port
+each_echoed "a UAS with a shared port"
+
+# 253: the RTP check failed
+run_calls 253 uac-no-ssrc.xml -rtp_shared_port
+grep -q "Dropping RTP that may be of more than one call" uas.err || fail "no warning of the dropped RTP"
+
+rm -f rtt.csv tags.csv uac.msg uas.err
+ok

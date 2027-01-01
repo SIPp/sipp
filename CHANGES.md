@@ -10,6 +10,13 @@ marked **Breaking**.
 
 ### Added
 
+- `-rtp_shared_port`: the RTP of all calls on one local port for audio and
+  one for video, rather than a pair of ports per call, to run in a
+  container with only those ports published. A packet's source address
+  tells its call, or its SSRC (`a=ssrc`) when peers share a port too or are
+  behind NAT; what may be of another call is dropped. New keywords
+  `[rtpstream_audio_ssrc]` and `[rtpstream_video_ssrc]` give the peer our
+  SSRCs. sipp-rs has them too
 - SRTP: the AEAD_AES_128_GCM and AEAD_AES_256_GCM suites of RFC 7714 for
   `a=crypto` lines (`[cryptosuiteaesgcm128_1audio]`, `...256_2video` and so on):
   a 12-byte master salt, the RTP header as associated data and a 16-byte

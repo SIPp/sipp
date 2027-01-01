@@ -645,11 +645,17 @@ pub struct RtpPorts {
     next: u16,
     min: u16,
     max: u16,
+    /// -rtp_shared_port: one for all calls.
+    pub shared: bool,
 }
 
 impl RtpPorts {
     pub fn new(min: u16, max: u16) -> RtpPorts {
-        RtpPorts { next: min, min, max }
+        RtpPorts { next: min, min, max, shared: false }
+    }
+
+    pub fn range(&self) -> (u16, u16) {
+        (self.min, self.max)
     }
 
     /// A socket on the next free port, and one on the port after it for
@@ -973,7 +979,37 @@ pub mod sdp {
     /// 0; None when neither has a port. SIPp's warning when there is no
     /// c= line for it.
     pub fn stream_remote(msg: &str, kind: &str) -> Result<Option<(String, u16)>, String> {
-        let Some(body) = crate::sip::body_start(msg) else { return Ok(None) };
+        let Some((sdp, media, port)) = stream_section(msg, kind) else { return Ok(None) };
+        match media_connection(sdp, media) {
+            ([], _) => Err(format!("extract_rtp_remote_addr: no c= line for m={kind} in SDP message body")),
+            (host, _) => Ok(Some((text(host), port))),
+        }
+    }
+
+    /// The SSRCs of the a=ssrc lines (RFC 5576) of the media section that
+    /// stream_remote() takes.
+    pub fn stream_ssrcs(msg: &str, kind: &str) -> Vec<u32> {
+        let mut ssrcs = Vec::new();
+        let Some((_, media, _)) = stream_section(msg, kind) else { return ssrcs };
+        const ATTRIBUTE: &[u8] = b"\na=ssrc:";
+        let mut at = 0;
+        while let Some(i) = find(media, ATTRIBUTE, at) {
+            at = i + ATTRIBUTE.len();
+            let digits = media[at..].iter().take_while(|c| c.is_ascii_digit()).count();
+            // Each has a line per attribute of the source.
+            if let Some(ssrc) = std::str::from_utf8(&media[at..at + digits]).ok().and_then(|d| d.parse().ok()) {
+                if !ssrcs.contains(&ssrc) {
+                    ssrcs.push(ssrc);
+                }
+            }
+        }
+        ssrcs
+    }
+
+    /// The SDP from the line break before it, and the section and the port
+    /// of the media of a kind that stream_remote() takes.
+    fn stream_section<'a>(msg: &'a str, kind: &str) -> Option<(&'a [u8], &'a [u8], u16)> {
+        let body = crate::sip::body_start(msg)?;
         // From the blank line, so that every line starts with '\n'.
         let sdp = &msg.as_bytes()[body + 2..];
         let prefix = format!("\nm={kind}");
@@ -994,13 +1030,7 @@ pub mod sdp {
                 break;
             }
         }
-        if port == 0 {
-            return Ok(None);
-        }
-        match media_connection(sdp, media) {
-            ([], _) => Err(format!("extract_rtp_remote_addr: no c= line for m={kind} in SDP message body")),
-            (host, _) => Ok(Some((text(host), port))),
-        }
+        (port != 0).then_some((sdp, media, port))
     }
 
     /// Whether the message has a c= line of the IP version (SIPp's check
@@ -1609,6 +1639,16 @@ mod tests {
         assert_eq!(audio(media_only), Err("extract_rtp_remote_addr: no c= line for m=audio in SDP message body".into()));
         assert_eq!(sdp::stream_remote(media_only, "video"), Ok(Some(("192.0.2.2".into(), 7000))));
         assert_eq!(audio("X\r\n\r\nv=0\r\nm=audio 0 RTP/AVP 0\r\n"), Ok(None));
+    }
+
+    #[test]
+    fn sdp_stream_ssrcs() {
+        let msg = "INVITE sip:a SIP/2.0\r\n\r\nv=0\r\nc=IN IP4 192.0.2.1\r\nm=audio 0 RTP/AVP 0\r\na=ssrc:9 cname:a\r\nm=audio 4000 RTP/AVP 0\r\n\
+                   a=ssrc:4294967295 cname:a\r\na=ssrc:4294967295 label:x\r\na=ssrc:12\r\na=ssrc:4294967296 cname:b\r\na=ssrc:x\r\n\
+                   m=video 4002 RTP/AVP 99\r\na=ssrc-group:FID 1 2\r\na=ssrc:1 cname:v\r\n";
+        assert_eq!(sdp::stream_ssrcs(msg, "audio"), [u32::MAX, 12]);
+        assert_eq!(sdp::stream_ssrcs(msg, "video"), [1]);
+        assert!(sdp::stream_ssrcs("INVITE sip:a SIP/2.0\r\n\r\nv=0\r\n", "audio").is_empty());
     }
 
     #[test]

@@ -68,6 +68,8 @@ template<class T> using my_unique_ptr = std::unique_ptr<T, free_delete>;
 #define MAX_UDP_RECV_BUFFER           8192
 #define MAX_UDP_SEND_BUFFER           8192
 #define RTCP_DRAIN_MS                 1000
+/* what waits on a shared port for a stream that is not read */
+#define RTPSTREAM_UNREAD_BYTES 4096
 /* a playback thread's stack: its RTP, SRTP and pcap plays and echoes run
  * in 64 KB, where the 8 MB default of hundreds of threads would take
  * gigabytes of address space */
@@ -182,6 +184,11 @@ struct threaddata_t
             close(pcap_socket);
         }
 #endif
+        for (int fd : arrived_fds) {
+            if (fd != -1) {
+                close(fd);
+            }
+        }
     }
 
     pthread_t id{};
@@ -208,7 +215,26 @@ struct threaddata_t
     int             pcap_socket = -1; /* the raw socket of its pcap plays */
 #endif
     std::vector<taskentry_t*> tasklist; /* max_tasks of them */
+    /* -rtp_shared_port: the watched streams that packets came for, and a
+     * pipe (key 1) that wakes the thread up for the first of them */
+    std::mutex arrived_mutex;
+    std::vector<RtpSharedStream *> arrived;
+    int arrived_fds[2] = {-1, -1};
 };
+
+void rtpstream_shared_arrived(RtpSharedStream *stream)
+{
+    threaddata_t *threaddata = ((taskentry_t *)stream->owner)->parent_thread;
+    bool first;
+    {
+        std::lock_guard lock(threaddata->arrived_mutex);
+        first = threaddata->arrived.empty();
+        threaddata->arrived.push_back(stream);
+    }
+    if (first && write(threaddata->arrived_fds[1], "", 1) < 0 && errno != EAGAIN) {
+        WARNING_NO("Could not wake an RTP playback thread up");
+    }
+}
 
 /* The time of a playback thread, in ms */
 static unsigned long rtpstream_thread_ms(const threaddata_t* threaddata)
@@ -562,6 +588,12 @@ int clear_bit(unsigned long* context, int value)
 taskentry_t::~taskentry_t()
 {
     /* close sockets associated with this call */
+    if (shared[0] || shared[1]) {
+        /* they are all calls' */
+        audio_rtp_socket = video_rtp_socket = -1;
+        delete shared[0];
+        delete shared[1];
+    }
     if (audio_rtp_socket != -1) {
         close(audio_rtp_socket);
     }
@@ -691,7 +723,7 @@ static void rtpstream_process_task_flags(taskentry_t* taskinfo, unsigned long* r
     /* Clear the flag before connecting: the call's thread sets it
      * again, without the mutex, for a socket it adds meanwhile, which
      * clearing it afterwards left unconnected. */
-    if (taskinfo->flags.fetch_and(~TI_RECONNECTSOCKET) & TI_RECONNECTSOCKET) {
+    if ((taskinfo->flags.fetch_and(~TI_RECONNECTSOCKET) & TI_RECONNECTSOCKET) && !rtp_shared_port) {
         int remote_addr_len;
         int rc = -1;
 
@@ -906,9 +938,10 @@ public:
     /* Read from sock, datagrams of up to size bytes. One reader is kept
      * per thread: its message headers stay as they are for as long as its
      * buffer does. */
-    void reset(int new_sock, RtpstreamBuffer &buffer, size_t new_size)
+    void reset(int new_sock, RtpSharedStream *new_shared, RtpstreamBuffer &buffer, size_t new_size)
     {
         sock = new_sock;
+        shared = new_shared;
 #ifdef HAVE_RECVMMSG
         unsigned char *new_data = buffer.get(RTPSTREAM_RECV_BATCH * new_size);
         if (new_data != data || new_size != size) {
@@ -937,6 +970,10 @@ public:
             errno = ENOMEM;
             return -1;
         }
+        if (shared) {
+            *packet = data;
+            return shared->recv(data, size);
+        }
 #ifdef HAVE_RECVMMSG
         if (index == count) {
             /* fewer than a batch came last time: none were left */
@@ -960,6 +997,7 @@ public:
 
 private:
     int sock = -1;
+    RtpSharedStream *shared = nullptr; /* instead of the socket */
     unsigned char *data = nullptr;
     size_t size = 0;
 #ifdef HAVE_RECVMMSG
@@ -971,6 +1009,29 @@ private:
     int index = RTPSTREAM_RECV_BATCH;
 #endif
 };
+
+/* Send a packet of a call's audio or video to its peer, from the socket
+ * connected to it or from the shared one. Called under the task's mutex. */
+static ssize_t rtpstream_send(taskentry_t *taskinfo, bool video, const void *data, size_t len)
+{
+    const int sock = video ? taskinfo->video_rtp_socket : taskinfo->audio_rtp_socket;
+    if (!taskinfo->shared[video]) {
+        return send(sock, data, len, 0);
+    }
+    const struct sockaddr_storage &remote = video ? taskinfo->remote_video_rtp_addr : taskinfo->remote_audio_rtp_addr;
+    return sendto(sock, data, len, 0, (const struct sockaddr *)&remote, socklen_from_addr(&remote));
+}
+
+/* Read a packet of a call's audio or video, if one waits */
+static ssize_t rtpstream_recv(taskentry_t *taskinfo, bool video, void *buf, size_t size,
+                              struct sockaddr_storage *from = nullptr, sipp_socklen_t *from_len = nullptr)
+{
+    if (taskinfo->shared[video]) {
+        return taskinfo->shared[video]->recv(buf, size, from, from_len);
+    }
+    const int sock = video ? taskinfo->video_rtp_socket : taskinfo->audio_rtp_socket;
+    return recvfrom(sock, buf, size, MSG_DONTWAIT, (sockaddr *)(void *)from, from_len);
+}
 
 /* The probe of a call's audio or video when pattern 7 plays, or nullptr */
 static rtpprobe_check_t *rtpstream_probing(const taskentry_t *taskinfo, bool video)
@@ -1153,12 +1214,12 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                 }
 
                 /* now send the actual packet */
-                rc = send(taskinfo->audio_rtp_socket, audio_out.data(), audio_out.size(), 0);
+                rc = rtpstream_send(taskinfo, false, audio_out.data(), audio_out.size());
                 if (rc < 0 && errno == ECONNREFUSED) {
                     /* The port unreachable of an earlier packet, as the peer
                      * has not opened its port yet: reported once, and this
                      * packet was not sent. Send it, and play on. */
-                    rc = send(taskinfo->audio_rtp_socket, audio_out.data(), audio_out.size(), 0);
+                    rc = rtpstream_send(taskinfo, false, audio_out.data(), audio_out.size());
                 }
                 if (rc < 0)
                 {
@@ -1173,7 +1234,9 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                     {
                         /* this looks like a permanent error  - should we ignore ENETUNREACH? */
                         debugprint("closing rtp socket %d due to error %d in rtpstream_new_call callinfo=%p\n", taskinfo->audio_rtp_socket.load(), errno);
-                        close(taskinfo->audio_rtp_socket);
+                        if (!taskinfo->shared[false]) {
+                            close(taskinfo->audio_rtp_socket);
+                        }
                         taskinfo->audio_rtp_socket = -1;
                     }
                 }
@@ -1222,7 +1285,11 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                          * play reads it. A failed resize leaves the flag
                          * as it was, to try again on the next packet. */
                         int rcvbuf = read_in ? rtp_buffsize : 1;
-                        if (!setsockopt(taskinfo->audio_rtp_socket, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf))) {
+                        if (taskinfo->shared[false]) {
+                            taskinfo->shared[false]->set_limit(read_in ? rtp_buffsize : RTPSTREAM_UNREAD_BYTES);
+                            taskinfo->audio_rcvbuf_small = !read_in;
+                        } else if (!setsockopt(taskinfo->audio_rtp_socket, SOL_SOCKET, SO_RCVBUF, &rcvbuf,
+                                               sizeof(rcvbuf))) {
                             taskinfo->audio_rcvbuf_small = !read_in;
                         }
                     }
@@ -1230,7 +1297,7 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                     const unsigned char *packet;
                     if (read_in) {
                         audio_in.assign(audio_in_size, 0);
-                        reader.reset(taskinfo->audio_rtp_socket, packet_in,
+                        reader.reset(taskinfo->audio_rtp_socket, taskinfo->shared[false], packet_in,
                                      std::max<size_t>(media_bufsize, audio_in_size));
                     }
                     while (read_in && (rc = reader.next(&packet)) >= 0) {
@@ -1459,12 +1526,12 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                 }
 
                 /* now send the actual packet */
-                rc = send(taskinfo->video_rtp_socket, video_out.data(), video_out.size(), 0);
+                rc = rtpstream_send(taskinfo, true, video_out.data(), video_out.size());
                 if (rc < 0 && errno == ECONNREFUSED) {
                     /* The port unreachable of an earlier packet, as the peer
                      * has not opened its port yet: reported once, and this
                      * packet was not sent. Send it, and play on. */
-                    rc = send(taskinfo->video_rtp_socket, video_out.data(), video_out.size(), 0);
+                    rc = rtpstream_send(taskinfo, true, video_out.data(), video_out.size());
                 }
                 if (rc < 0)
                 {
@@ -1479,7 +1546,9 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
                     {
                         /* this looks like a permanent error  - should we ignore ENETUNREACH? */
                         debugprint("closing rtp socket %d due to error %d in rtpstream_new_call callinfo=%p\n", taskinfo->video_rtp_socket.load(), errno);
-                        close(taskinfo->video_rtp_socket);
+                        if (!taskinfo->shared[true]) {
+                            close(taskinfo->video_rtp_socket);
+                        }
                         taskinfo->video_rtp_socket = -1;
                     }
                 }
@@ -1512,7 +1581,8 @@ static unsigned long rtpstream_playrtptask(taskentry_t* taskinfo,
 
                     video_in.assign(video_in_size, 0);
                     static thread_local RtpstreamReader reader;
-                    reader.reset(taskinfo->video_rtp_socket, packet_in, std::max<size_t>(media_bufsize, video_in_size));
+                    reader.reset(taskinfo->video_rtp_socket, taskinfo->shared[true], packet_in,
+                                 std::max<size_t>(media_bufsize, video_in_size));
                     const unsigned char *packet;
                     while ((rc = reader.next(&packet)) >= 0) {
                         video_echo = true;
@@ -1694,6 +1764,15 @@ struct rtpecho_buffers_t
  * closed socket is not another's yet. */
 static void rtpstream_watch_echo(threaddata_t* threaddata, taskentry_t* taskinfo, bool video, int fd)
 {
+    if (RtpSharedStream *shared = taskinfo->shared[video]) {
+        /* the shared port's thread tells of its packets, but not of those
+         * that came before */
+        shared->watch(fd != -1);
+        if (fd != -1 && shared->waiting()) {
+            rtpstream_shared_arrived(shared);
+        }
+        return;
+    }
     int& watched = taskinfo->echo_watched[video];
     if (watched == fd) {
         return;
@@ -1747,7 +1826,7 @@ static bool rtpstream_echotask(taskentry_t* taskinfo, bool video, rtpecho_buffer
         /* SRTP comes in the size its payload is set for, plain RTP in
          * up to the echo buffer's */
         packet_in.resize(rx ? sizeof(rtp_header_t) + rx->getSrtpPayloadSize() + rtpstream_tag_len(rx) : msg.size(), 0);
-        nr = recvfrom(sock, packet_in.data(), packet_in.size(), MSG_DONTWAIT /* NON-BLOCKING */, (sockaddr *) (void *) &remote_rtp_addr, &len);
+        nr = rtpstream_recv(taskinfo, video, packet_in.data(), packet_in.size(), &remote_rtp_addr, &len);
 
         if (nr < 0)
         {
@@ -1893,7 +1972,7 @@ static bool rtpstream_listentask(taskentry_t* taskinfo, bool video, rtpecho_buff
         return false;
     }
     buffers.packet_in.resize(buffers.msg.size());
-    ssize_t nr = recv(sock, buffers.packet_in.data(), buffers.packet_in.size(), MSG_DONTWAIT);
+    ssize_t nr = rtpstream_recv(taskinfo, video, buffers.packet_in.data(), buffers.packet_in.size());
     if (nr >= 0) {
         rtpstream_count_received(taskinfo, video, buffers.packet_in.data(), nr);
     }
@@ -1917,7 +1996,7 @@ static bool rtpstream_probetask(taskentry_t *taskinfo, bool video, rtpecho_buffe
                       (rx ? rtpstream_tag_len(rx) : 0);
     buffers.packet_in.resize(buffers.msg.size());
     ssize_t nr;
-    while ((nr = recv(sock, buffers.packet_in.data(), buffers.packet_in.size(), MSG_DONTWAIT)) >= 0) {
+    while ((nr = rtpstream_recv(taskinfo, video, buffers.packet_in.data(), buffers.packet_in.size())) >= 0) {
         (video ? rtpstream_vbytes_in : rtpstream_abytes_in).fetch_add(nr, std::memory_order_relaxed);
         rtpstream_count_received(taskinfo, video, buffers.packet_in.data(), nr);
         rtpstream_probe_echo(taskinfo, video, buffers.packet_in.data(), nr, rx, srtp_len);
@@ -1956,6 +2035,34 @@ static void rtpstream_playpcaptask(taskentry_t* taskinfo, threaddata_t* threadda
     }
 }
 #endif
+
+/* -rtp_shared_port: echo, count or time the packets that came for the
+ * watched streams of the thread's calls, as it does those of the sockets
+ * it polls */
+static void rtpstream_read_arrived(threaddata_t *threaddata, rtpecho_buffers_t &buffers)
+{
+    char drained[64];
+    while (read(threaddata->arrived_fds[0], drained, sizeof(drained)) > 0) {}
+    std::vector<RtpSharedStream *> arrived;
+    {
+        std::lock_guard lock(threaddata->arrived_mutex);
+        arrived.swap(threaddata->arrived);
+    }
+    for (RtpSharedStream *stream : arrived) {
+        taskentry_t *taskinfo = (taskentry_t *)stream->owner;
+        const bool video = stream->video;
+        stream->taken();
+        /* no more than wait now, for the other calls to have their turn */
+        for (size_t left = stream->waiting_count(); left > 0; left--) {
+            if (!rtpstream_echotask(taskinfo, video, buffers) && !rtpstream_listentask(taskinfo, video, buffers) &&
+                !rtpstream_probetask(taskinfo, video, buffers)) {
+                /* nothing more to watch on it, until the next pass */
+                stream->watch(false);
+                break;
+            }
+        }
+    }
+}
 
 /* code checked */
 static void* rtpstream_playback_thread(void* params)
@@ -2017,6 +2124,16 @@ static void* rtpstream_playback_thread(void* params)
                     rtpstream_end_probes(taskinfo);
                     rtpstream_watch_echo(threaddata, taskinfo, false, -1);
                     rtpstream_watch_echo(threaddata, taskinfo, true, -1);
+                    if (rtp_shared_port) {
+                        /* no more come for it: the call took it off the port */
+                        std::lock_guard lock(threaddata->arrived_mutex);
+                        std::vector<RtpSharedStream *> &arrived = threaddata->arrived;
+                        arrived.erase(std::remove_if(arrived.begin(), arrived.end(),
+                                                     [taskinfo](const RtpSharedStream *stream) {
+                                                         return stream->owner == taskinfo;
+                                                     }),
+                                      arrived.end());
+                    }
                     delete taskinfo;
                     continue;
                 }
@@ -2093,8 +2210,9 @@ static void* rtpstream_playback_thread(void* params)
                 {
                     taskentry_t* echo_task = (taskentry_t*) (uintptr_t) (echo_events[i].key & ~(uint64_t) 1);
                     bool video = echo_events[i].key & 1;
-                    if (!echo_task)
-                    {
+                    if (!echo_task && video) {
+                        rtpstream_read_arrived(threaddata, echo_buffers);
+                    } else if (!echo_task) {
                         woken = true;
                     } else if (!rtpstream_echotask(echo_task, video, echo_buffers) &&
                                !rtpstream_listentask(echo_task, video, echo_buffers) &&
@@ -2226,6 +2344,12 @@ static int rtpstream_start_task(rtpstream_callinfo_t* callinfo)
             /* a wake-up must not block the call's thread, nor its drain the playback thread */
             nonblocking = nonblocking && fcntl(wake_fds[i], F_SETFL, O_NONBLOCK) == 0;
         }
+        if (rtp_shared_port) {
+            nonblocking = nonblocking && !pipe(threaddata->arrived_fds) &&
+                          !fcntl(threaddata->arrived_fds[0], F_SETFL, O_NONBLOCK) &&
+                          !fcntl(threaddata->arrived_fds[1], F_SETFL, O_NONBLOCK) &&
+                          threaddata->poller.add(threaddata->arrived_fds[0], POLLER_IN, 1);
+        }
         if (!nonblocking || !threaddata->poller.valid() || !threaddata->poller.add(wake_fds[0], POLLER_IN, 0)) {
             delete threaddata;
             return 0;
@@ -2298,6 +2422,12 @@ static void rtpstream_stop_task(rtpstream_callinfo_t* callinfo)
 
     if (taskinfo)
     {
+        /* no packet of a shared port for the call after it ends */
+        for (RtpSharedStream *shared : taskinfo->shared) {
+            if (shared) {
+                rtpshared_remove(shared);
+            }
+        }
 #ifdef PCAPPLAY
         /* no pcap packet of the call after it ends */
         {
@@ -2816,10 +2946,56 @@ static int rtpstream_get_localport(int* rtpsocket, int* rtcpsocket)
     return port_number;
 }
 
+/* Have the shared port know where a call's audio or video comes from */
+static void rtpstream_shared_remote(taskentry_t *taskinfo, bool video)
+{
+    if (taskinfo->shared[video]) {
+        rtpshared_set_remote(taskinfo->shared[video],
+                             video ? taskinfo->remote_video_rtp_addr : taskinfo->remote_audio_rtp_addr,
+                             taskinfo->remote_ssrcs[video]);
+    }
+}
+
+/* -rtp_shared_port: put a call's audio or video on the port of all calls' */
+static int rtpstream_get_sharedport(rtpstream_callinfo_t *callinfo, bool video)
+{
+    taskentry_t *taskinfo = rtpstream_task(callinfo);
+    int &local_port = video ? callinfo->local_videoport : callinfo->local_audioport;
+
+    if (local_port) {
+        return local_port;
+    }
+    const int port = rtpshared_port(video);
+    if (!port || (!taskinfo->parent_thread && !rtpstream_start_task(callinfo))) {
+        return 0;
+    }
+    std::lock_guard lock(taskinfo->mutex);
+    taskinfo->shared[video] =
+        new RtpSharedStream(taskinfo, video, video ? callinfo->video_ssrc_id : callinfo->audio_ssrc_id);
+    (video ? taskinfo->video_rtp_socket : taskinfo->audio_rtp_socket) = rtpshared_socket(video);
+    rtpstream_shared_remote(taskinfo, video);
+    return local_port = port;
+}
+
+void rtpstream_set_remote_ssrcs(rtpstream_callinfo_t *callinfo, const std::vector<uint32_t> &audio,
+                                const std::vector<uint32_t> &video)
+{
+    taskentry_t *taskinfo = rtpstream_task(callinfo);
+    std::lock_guard lock(taskinfo->mutex);
+    taskinfo->remote_ssrcs[0] = audio;
+    taskinfo->remote_ssrcs[1] = video;
+    rtpstream_shared_remote(taskinfo, false);
+    rtpstream_shared_remote(taskinfo, true);
+}
+
 /* code checked */
 int rtpstream_get_local_audioport(rtpstream_callinfo_t* callinfo)
 {
     debugprint("rtpstream_get_local_audioport callinfo=%p", callinfo);
+
+    if (rtp_shared_port) {
+        return rtpstream_get_sharedport(callinfo, false);
+    }
 
     int   rtp_socket;
     int   rtcp_socket;
@@ -2858,6 +3034,10 @@ int rtpstream_get_local_audioport(rtpstream_callinfo_t* callinfo)
 int rtpstream_get_local_videoport(rtpstream_callinfo_t* callinfo)
 {
     debugprint("rtpstream_get_local_videoport callinfo=%p", callinfo);
+
+    if (rtp_shared_port) {
+        return rtpstream_get_sharedport(callinfo, true);
+    }
 
     int   rtp_socket;
     int   rtcp_socket;
@@ -3006,6 +3186,8 @@ static void rtpstream_set_remote_address(rtpstream_callinfo_t* callinfo, taskent
         taskinfo->flags &= ~TI_NULL_VIDEOIP;
     }
 
+    rtpstream_shared_remote(taskinfo, false);
+    rtpstream_shared_remote(taskinfo, true);
     taskinfo->flags |= TI_RECONNECTSOCKET;
 
     /* may want to start a playback (listen) task here if no task running? */
@@ -3563,6 +3745,9 @@ rtpstream_received_t rtpstream_received(rtpstream_callinfo_t* callinfo, bool vid
 /* code checked */
 int rtpstream_shutdown()
 {
+    /* before the threads it tells of what came */
+    rtpshared_shutdown();
+
     int            count = 0;
     void*          rtpresult;
     int            total_rtpresults;

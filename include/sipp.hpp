@@ -299,6 +299,8 @@ MAYBE_EXTERN double             audiotolerance          DEFVAL(1.0);
 MAYBE_EXTERN double             videotolerance          DEFVAL(1.0);
 
 MAYBE_EXTERN bool               rtp_echo_enabled        DEFVAL(0);
+/* -rtp_shared_port: one RTP port for all calls */
+MAYBE_EXTERN bool rtp_shared_port DEFVAL(false);
 MAYBE_EXTERN std::string media_ip; /* also used for hostnames */
 MAYBE_EXTERN int                media_port              DEFVAL(0);
 MAYBE_EXTERN size_t             media_bufsize           DEFVAL(2048);

@@ -198,6 +198,10 @@ pub static OPTIONS: &[Opt] = &[
     Opt("min_rtp_port", Args(1), &["Minimum port number for RTP socket range."]),
     Opt("max_rtp_port", Args(1), &["Maximum port number for RTP socket range."]),
     Opt("mp", Args(1), &["Sets -min_rtp_port for backwards compatibility."]),
+    Opt("rtp_shared_port", Args(0), &[
+        "Use one local port for the audio RTP of all calls, the first free one from -min_rtp_port, and one for the video, from two above it, each with the next port for RTCP, rather than ports for each call.\n",
+        "A received packet is of the call whose peer signalled its source address in the SDP; of calls whose peers have the same address, or none, the one whose SSRC it has (a=ssrc). Others are dropped. Implies -random_base_ssrc.",
+    ]),
     Opt("rtp_payload", Args(1), &["RTP default payload type."]),
     Opt("rtp_threadtasks", Args(1), &["RTP number of playback tasks (calls) per thread (default: 50)."]),
     Opt("rtp_buffsize", Args(1), &["Set the rtp socket send/receive buffer size."]),

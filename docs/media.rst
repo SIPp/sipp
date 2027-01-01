@@ -27,6 +27,46 @@ More details on how to do this can be found in the action reference
 section.
 
 
+One RTP port for all calls
+``````````````````````````
+
+By default ``rtp_stream`` and the ``rtp_echo`` action take a pair of ports
+per call from the -min_rtp_port/-max_rtp_port range. With
+``-rtp_shared_port``, the audio of all calls uses one local UDP port and
+the video another, each with the port after it for RTCP: for
+``-min_rtp_port 6000``, 6000 for audio and 6002 for video, or the next
+free ones. SIPp can then run in a container, or behind a firewall, with
+only those ports published, and no longer needs two open files per call
+for its media. Scenarios need no change: ``[rtpstream_audio_port]`` and
+``[rtpstream_video_port]`` give the same ports in every call.
+
+A received packet goes to a call by these rules:
+
++ The source address and port tell the call, as the peer signalled them
+  in its SDP.
++ When several calls have the same remote address and port, because the
+  peer shares a port too, the SSRC does: it must be one of the
+  ``a=ssrc`` lines of the peer's SDP, or the SSRC SIPp itself sends with
+  in that call, which an echo comes back with.
++ A packet from an address no peer signalled, as behind a NAT, is taken
+  if exactly one call was signalled its SSRC.
++ Anything else is dropped, as a guess could give a call the media of
+  another. SIPp warns once if that is for want of ``a=ssrc`` lines.
+
+To let a peer that shares a port tell SIPp's calls apart, give it the
+SSRCs in the SDP::
+
+      m=audio [rtpstream_audio_port] RTP/AVP 0
+      a=rtpmap:0 PCMU/8000
+      a=ssrc:[rtpstream_audio_ssrc] cname:sipp
+
+The option implies ``-random_base_ssrc``, so that two SIPps do not use the
+same SSRCs. One thread reads each port. The kernel holds what it has not
+read yet, up to ``net.core.rmem_max``: raise that for thousands of calls.
+The PCAP play actions are not affected: they send from ``[media_port]``,
+which is the same for all calls already.
+
+
 RTP check functionality
 ```````````````````````
 

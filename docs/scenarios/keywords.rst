@@ -147,10 +147,20 @@ Keyword list
   later uses in the same call give the same port.
   ``[rtpstream_audio_port+1]`` gives the RTCP port.
 
+  With ``-rtp_shared_port`` it is the same port for every call.
+
 ``[rtpstream_video_port]``
 ==========================
 :Description: As ``[rtpstream_audio_port]``, for the call's video
   ``rtp_stream``.
+
+``[rtpstream_audio_ssrc]``, ``[rtpstream_video_ssrc]``
+======================================================
+:Description: The SSRC of the RTP packets that the call's audio or video
+  ``rtp_stream`` sends, in decimal, for an ``a=ssrc`` line of the SDP
+  (:RFC:`5576`): ``a=ssrc:[rtpstream_audio_ssrc] cname:sipp``. A peer with
+  one RTP port for all calls needs it to tell SIPp's calls apart when
+  they share a port too (``-rtp_shared_port``).
 
 .. note::
   ``rtp_stream`` and the ``play_pcap_*`` actions use different ports, so

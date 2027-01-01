@@ -36,6 +36,7 @@ mod lua;
 mod plugin;
 mod posix;
 mod raw;
+mod rtpshared;
 mod scenario;
 mod screen;
 mod sip;
@@ -269,6 +270,7 @@ struct Args {
     transport: Transport,
     rtp_echo: bool,
     rtp_ports: (u16, u16),
+    rtp_shared_port: bool,
     /// Without -p, SIPp falls back to another port when 5060 is taken.
     explicit_port: bool,
     scenario: Scenario,
@@ -748,6 +750,7 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
     let (mut scenario_given, mut max_calls_csv, mut rate_set) = (false, false, false);
     let mut scenario_dir = std::path::PathBuf::new();
     let (mut ip, mut port, mut service) = (None::<String>, None, "service".to_string());
+    let mut rtp_shared_port = false;
     let (mut min_rtp_port, mut max_rtp_port, mut rtp_echo) = (6000u16, 65535u16, false);
     let (mut remote, mut max_calls, mut rate, mut rate_period_ms, mut limit, mut pause_ms) =
         (None, None, 10.0, 1000, usize::MAX, 0);
@@ -899,6 +902,7 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
             "-mp" | "-min_rtp_port" => min_rtp_port = num(arg, val()?)?,
             "-max_rtp_port" => max_rtp_port = num(arg, val()?)?,
             "-rtp_echo" => rtp_echo = true,
+            "-rtp_shared_port" => rtp_shared_port = true,
             "-m" => max_calls = Some(num(arg, val()?)?),
             "-m_csv" => max_calls_csv = true,
             "-r" => {
@@ -1506,6 +1510,7 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
         rtp_echo,
         srtpctx: media::echo_debug::ON.load(Ordering::Relaxed).then_some(send_mode),
         rtp_ports: (min_rtp_port, max_rtp_port),
+        rtp_shared_port,
         scenario,
         scenario_name,
         // SIPp's user_port: -p 0 is none.
@@ -1550,7 +1555,8 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
             rtcheck_loose,
             audio_tolerance,
             video_tolerance,
-            ssrc_base: if random_base_ssrc { call::Rng::new(seed_now()).next_u32() >> 1 } else { 0xCA11_0000 },
+            // On a shared port, one that is not a peer SIPp's.
+            ssrc_base: if random_base_ssrc || rtp_shared_port { call::Rng::new(seed_now()).next_u32() >> 1 } else { 0xCA11_0000 },
             scenario_dir,
             has_media,
             rsa: rsa.is_some(),
@@ -3300,6 +3306,9 @@ impl Engine {
     /// rtp_stream="wait": the calls whose streams the media threads saw
     /// play out go on, as they end and not polled for.
     fn rtp_played(&mut self) {
+        if let Some(text) = rtpshared::take_warning() {
+            self.args.log.warning(text);
+        }
         let ended = mediapool::take_ended();
         if ended.is_empty() {
             return;
@@ -4532,7 +4541,7 @@ fn main() -> ExitCode {
                 args.log.print_errors();
                 return ExitCode::from(EXIT_FATAL_ERROR);
             }
-            if 2 * args.limit as u64 + sockets > open {
+            if !args.rtp_shared_port && 2 * args.limit as u64 + sockets > open {
                 args.log.warning(&format!("Maximum number of open sockets ({sockets}) plus two per open call ({}) should be less than the maximum number of open files ({open}) to allow for media support. Tune this with the `ulimit` command, the -l option or the -max_socket option", args.limit));
             }
         }
@@ -4575,7 +4584,8 @@ fn main() -> ExitCode {
     let keyboard = if args.nostdin || args.background || failure.is_some() || tls_failure.is_some() { None } else { control::Keyboard::open() };
     let live_screen = !args.background && std::io::stdout().is_terminal();
     let rate_scale = args.rate_scale;
-    let rtp_ports = media::RtpPorts::new(args.rtp_ports.0, args.rtp_ports.1);
+    let mut rtp_ports = media::RtpPorts::new(args.rtp_ports.0, args.rtp_ports.1);
+    rtp_ports.shared = args.rtp_shared_port;
     mediapool::set_tolerance(args.cfg.audio_tolerance, args.cfg.video_tolerance);
     if let Some(dtmf_types) = args.counts_received {
         mediapool::count_received(dtmf_types);

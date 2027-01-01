@@ -563,6 +563,35 @@ static std::string sdp_media_remote(std::string_view sdp, std::string_view prefi
     return host;
 }
 
+/* The SSRCs of the a=ssrc lines (RFC 5576) of the media of a kind, of the
+ * m-line sdp_media_remote() takes */
+static std::vector<uint32_t> sdp_media_ssrcs(const char *msg, std::string_view prefix)
+{
+    std::vector<uint32_t> ssrcs;
+    const char *body = strstr(msg, "\r\n\r\n");
+    if (!body) {
+        return ssrcs;
+    }
+    const std::string_view sdp(body + 2);
+    size_t pos = 0;
+    std::string_view section;
+    if (!sdp_media_port(sdp, prefix, pos, section) && !sdp_media_port(sdp, prefix, pos, section)) {
+        return ssrcs;
+    }
+    static constexpr std::string_view attribute = "\na=ssrc:";
+    size_t at = 0;
+    while ((at = section.find(attribute, at)) != std::string_view::npos) {
+        at += attribute.size();
+        uint32_t ssrc;
+        /* each has a line per attribute of the source */
+        if (std::from_chars(section.data() + at, section.data() + section.size(), ssrc).ec == std::errc() &&
+            std::find(ssrcs.begin(), ssrcs.end(), ssrc) == ssrcs.end()) {
+            ssrcs.push_back(ssrc);
+        }
+    }
+    return ssrcs;
+}
+
 void call::extract_rtp_remote_addr(const char* msg, std::string &audio_host, int &audio_port,
                                    std::string &video_host, int &video_port)
 {
@@ -3184,6 +3213,12 @@ std::string call::buildSendingMessage(SendingMessage *src, int P_index, char *sc
           logSrtpInfo("call::createSendingMessage():  E_Message_RTPStream_Video_Port: %d\n", temp_video_port);
           append_number(out, temp_video_port);
         } break;
+        case E_Message_RTPStream_Audio_SSRC:
+            append_number(out, rtpstream_callinfo.audio_ssrc_id);
+            break;
+        case E_Message_RTPStream_Video_SSRC:
+            append_number(out, rtpstream_callinfo.video_ssrc_id);
+            break;
         case E_Message_Media_IP_Type:
             out += (media_ip_is_ipv6 ? "6" : "4");
             break;
@@ -4343,7 +4378,13 @@ bool call::process_incoming(const char* msg, const struct sockaddr_storage* src,
                 return rejectCall();
             }
 
-            if (hasMedia == 1) {
+            if (rtp_shared_port) {
+                rtpstream_set_remote_ssrcs(&rtpstream_callinfo, sdp_media_ssrcs(msg, SDP_AUDIOPORT_PREFIX),
+                                           sdp_media_ssrcs(msg, SDP_VIDEOPORT_PREFIX));
+            }
+            /* a shared port needs to know where the media comes from, even
+             * when none is sent */
+            if (hasMedia == 1 || rtp_shared_port) {
                 extract_rtp_remote_addr(msg, audio_host, audio_port, video_host, video_port);
                 if ((audio_port == 0) && (video_port == 0)) {
                     WARNING("extract_rtp_remote_addr: no m=audio or m=video or m=image line found in SDP message body");
@@ -6829,6 +6870,27 @@ TEST(sdp, good_remote_media_addr_v6) {
     call.parse_media_addr(test_sdp_v6);
     ASSERT_EQ(call.has_media(), true);
     ASSERT_EQ(reference, call.get_audio_addr<struct sockaddr_in6>());
+}
+
+TEST(sdp, media_ssrcs)
+{
+    const char *msg = "INVITE sip:a SIP/2.0\r\n\r\n"
+                      "v=0\r\n"
+                      "c=IN IP4 192.0.2.1\r\n"
+                      "m=audio 0 RTP/AVP 0\r\n"
+                      "a=ssrc:9 cname:a\r\n"
+                      "m=audio 4000 RTP/AVP 0\r\n"
+                      "a=ssrc:4294967295 cname:a\r\n"
+                      "a=ssrc:4294967295 label:x\r\n"
+                      "a=ssrc:12\r\n"
+                      "a=ssrc:4294967296 cname:b\r\n"
+                      "a=ssrc:x\r\n"
+                      "m=video 4002 RTP/AVP 99\r\n"
+                      "a=ssrc-group:FID 1 2\r\n"
+                      "a=ssrc:1 cname:v\r\n";
+    EXPECT_EQ((std::vector<uint32_t>{4294967295u, 12}), sdp_media_ssrcs(msg, SDP_AUDIOPORT_PREFIX));
+    EXPECT_EQ(std::vector<uint32_t>{1}, sdp_media_ssrcs(msg, SDP_VIDEOPORT_PREFIX));
+    EXPECT_TRUE(sdp_media_ssrcs("INVITE sip:a SIP/2.0\r\n\r\nv=0\r\n", SDP_AUDIOPORT_PREFIX).empty());
 }
 
 TEST(sdp, remote_media_addr_of_each_media_section) {

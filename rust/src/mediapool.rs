@@ -13,6 +13,7 @@
 
 use crate::media::{self, counters, rtp_debug, Stream};
 use crate::pcap::Player;
+use crate::rtpshared;
 use crate::srtp;
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -535,8 +536,9 @@ fn summary_text(a: &mut RttAggregate) -> String {
 
 /// What the engine asks of a call's media.
 pub enum Cmd {
-    /// The call's audio or video RTP socket, and its RTCP one.
-    Sockets { video: bool, rtp: UdpSocket, rtcp: Option<UdpSocket> },
+    /// The call's audio or video RTP socket, and its RTCP one; or that of
+    /// all calls (-rtp_shared_port), and where the call's packets are then.
+    Sockets { video: bool, rtp: Arc<UdpSocket>, rtcp: Option<UdpSocket>, shared: Option<Arc<rtpshared::Queue>> },
     /// rtp_stream: a file, or a pattern and its check; Task::send() adds
     /// what to tell the engine when it has played. `call` names the call
     /// of an RTT probe's row.
@@ -578,6 +580,8 @@ struct Worker {
     tx: Sender<(u64, Box<Cmd>)>,
     wake: Arc<sys::Wake>,
     tasks: AtomicUsize,
+    /// -rtp_shared_port: what came for its calls.
+    arrived: Arc<rtpshared::Arrived>,
 }
 
 impl Worker {
@@ -733,8 +737,9 @@ impl Task {
             Some((w, _)) => w.clone(),
             None => {
                 let (tx, rx) = mpsc::channel();
-                let w = Arc::new(Worker { tx, wake: Arc::new(sys::Wake::new()), tasks: AtomicUsize::new(0) });
-                let wake = w.wake.clone();
+                let wake = Arc::new(sys::Wake::new());
+                let arrived = Arc::new(rtpshared::Arrived::new(wake.clone()));
+                let w = Arc::new(Worker { tx, wake: wake.clone(), tasks: AtomicUsize::new(0), arrived: arrived.clone() });
                 counters::THREADS.fetch_add(1, Relaxed);
                 // Each thread's clock is 1 ms ahead of the one before's,
                 // over 20 ms, as SIPp's shift_ms: its streams and plays go
@@ -744,7 +749,7 @@ impl Task {
                     .name("rtp".into())
                     .stack_size(THREAD_STACK)
                     .spawn(move || {
-                        let failed = run(rx, &wake, shift);
+                        let failed = run(rx, &wake, &arrived, shift);
                         counters::THREADS.fetch_sub(1, Relaxed);
                         failed
                     })
@@ -787,6 +792,11 @@ impl Task {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Where the shared port tells the task's thread of its packets.
+    pub fn arrived(&self) -> Arc<rtpshared::Arrived> {
+        self.worker.arrived.clone()
     }
 
     /// rtpstream_received(): what the call's audio or video port received
@@ -855,7 +865,9 @@ fn fail(mask: u64) {
 /// One media type's socket and what plays on it, in the thread.
 #[derive(Default)]
 struct Media {
-    sock: Option<UdpSocket>,
+    sock: Option<Arc<UdpSocket>>,
+    /// -rtp_shared_port: what came for it on the socket, all calls'.
+    shared: Option<Arc<rtpshared::Queue>>,
     /// The port after it, bound for the peer's RTCP and never answered.
     rtcp: Option<UdpSocket>,
     /// Boxed: a call's video has none, an echo's audio neither.
@@ -926,7 +938,11 @@ impl Media {
             // An echo or a check reads what comes on it from here on.
             self.size_rcvbuf(false);
         }
-        for (i, fd) in [self.sock.as_ref(), self.rtcp.as_ref()].into_iter().enumerate() {
+        if let Some(shared) = &self.shared {
+            shared.watch(want[0]);
+            return;
+        }
+        for (i, fd) in [self.sock.as_deref(), self.rtcp.as_ref()].into_iter().enumerate() {
             let Some(fd) = fd.map(AsRawFd::as_raw_fd) else { continue };
             if want[i] != self.polled[i] {
                 poll.watch(fd, key << 1 | i as u64, want[i]);
@@ -995,11 +1011,14 @@ impl Media {
     /// them per call; `small` false gives the buffer back.
     #[cfg(target_os = "linux")]
     fn size_rcvbuf(&mut self, small: bool) {
+        if let Some(shared) = &self.shared {
+            return shared.unread(small);
+        }
         let Some(sock) = &self.sock else { return };
         if small == self.rcvbuf_full.is_some() {
             return;
         }
-        let sock = socket2::SockRef::from(sock);
+        let sock = socket2::SockRef::from(&**sock);
         if small {
             // Linux doubles what it is given, and reports the double.
             self.rcvbuf_full = sock.recv_buffer_size().ok().filter(|_| sock.set_recv_buffer_size(1).is_ok());
@@ -1009,7 +1028,11 @@ impl Media {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn size_rcvbuf(&mut self, _small: bool) {}
+    fn size_rcvbuf(&mut self, small: bool) {
+        if let Some(shared) = &self.shared {
+            shared.unread(small);
+        }
+    }
 
     /// Its stream has played.
     fn played(&mut self) {
@@ -1081,6 +1104,9 @@ impl Media {
                 });
             }
         };
+        if let Some(shared) = &self.shared {
+            return shared.read(buf.len() / RECV_BATCH, each);
+        }
         // rtpstream_echotask(): an echo's receive error ends its reading
         // until the next pass, and fails it; an ICMP port unreachable for
         // an earlier echo (the peer's call ending) does neither.
@@ -1142,7 +1168,7 @@ pub const RECV_BATCH: usize = 8;
 /// what one recv() at a time takes, and without its last call, the one
 /// that finds none left.
 #[cfg(target_os = "linux")]
-fn recv_all(sock: &UdpSocket, buf: &mut [u8], mut each: impl FnMut(&[u8], SocketAddr)) -> Option<i32> {
+pub fn recv_all(sock: &UdpSocket, buf: &mut [u8], mut each: impl FnMut(&[u8], SocketAddr)) -> Option<i32> {
     let size = buf.len() / RECV_BATCH;
     loop {
         // SAFETY: plain C structs, all zeros empty.
@@ -1197,7 +1223,7 @@ fn socket_addr(addr: &libc::sockaddr_storage) -> Option<SocketAddr> {
 /// recv_all() one datagram at a time, where there is no recvmmsg(): into
 /// the first share of `buf`, from a socket that is non-blocking there.
 #[cfg(not(target_os = "linux"))]
-fn recv_all(sock: &UdpSocket, buf: &mut [u8], mut each: impl FnMut(&[u8], SocketAddr)) -> Option<i32> {
+pub fn recv_all(sock: &UdpSocket, buf: &mut [u8], mut each: impl FnMut(&[u8], SocketAddr)) -> Option<i32> {
     let size = buf.len() / RECV_BATCH;
     let slot = &mut buf[..size];
     loop {
@@ -1295,15 +1321,15 @@ struct TaskState {
 impl TaskState {
     fn apply(&mut self, cmd: Cmd, buf: &mut [u8]) {
         match cmd {
-            Cmd::Sockets { video, rtp, rtcp } => {
+            Cmd::Sockets { video, rtp, rtcp, shared } => {
                 // Linux reads them with MSG_DONTWAIT: recv_all() elsewhere
                 // needs them non-blocking.
                 #[cfg(not(target_os = "linux"))]
-                for s in std::iter::once(&rtp).chain(rtcp.as_ref()) {
+                for s in std::iter::once(&*rtp).chain(rtcp.as_ref()) {
                     let _ = s.set_nonblocking(true);
                 }
                 let m = &mut self.media[video as usize];
-                (m.sock, m.rtcp) = (Some(rtp), rtcp);
+                (m.sock, m.rtcp, m.shared) = (Some(rtp), rtcp, shared);
             }
             Cmd::Stream { call, video, mut stream, mut check, end } => {
                 // rtpstream_check_verdict(): the pattern playing gets its
@@ -1718,7 +1744,7 @@ fn tolerance(video: usize) -> f64 {
 
 /// rtpstream_playback_thread(): its calls' commands, due packets and
 /// sockets, in a poll set with the engine's wake-up.
-fn run(rx: Receiver<(u64, Box<Cmd>)>, wake: &sys::Wake, shift: Duration) -> u64 {
+fn run(rx: Receiver<(u64, Box<Cmd>)>, wake: &sys::Wake, arrived: &rtpshared::Arrived, shift: Duration) -> u64 {
     sys::block_signals();
     let mut poll = sys::MediaPoll::new();
     const WAKE: u64 = u64::MAX;
@@ -1852,6 +1878,14 @@ fn run(rx: Receiver<(u64, Box<Cmd>)>, wake: &sys::Wake, shift: Duration) -> u64 
                 m.drain_rtcp(&mut buf);
             } else {
                 m.read(&mut buf, video);
+            }
+        }
+        // After the wake-up is cleared, which one for what comes now sets again.
+        for (id, video) in arrived.take() {
+            gathered = true;
+            // None for a call that ended.
+            if let Some(t) = ids.get(&id).and_then(|&slot| slots[slot].as_mut()) {
+                t.media[video as usize].read(&mut buf, video as usize);
             }
         }
     }
@@ -2060,7 +2094,7 @@ mod tests {
         let media = UdpSocket::bind("127.0.0.1:0").unwrap();
         // As the pool's own: a read with nothing there must not block.
         media.set_nonblocking(true).unwrap();
-        t.media[0].sock = Some(media);
+        t.media[0].sock = Some(media.into());
         let mut seqs = Vec::new();
         for _ in 0..2 {
             t.apply(Cmd::Stream { call: 0, video: false, stream: stream(), check: None, end: None }, &mut buf);
@@ -2092,7 +2126,7 @@ mod tests {
         let mut t = TaskState { media: Default::default(), playback: [None, None, None, None], idle_pass: None, ended: false };
         let media = UdpSocket::bind("127.0.0.1:0").unwrap();
         media.set_nonblocking(true).unwrap();
-        t.media[0].sock = Some(media);
+        t.media[0].sock = Some(media.into());
         t.media[0].seq = 65535;
         let mut pkt = [0u8; 512];
         for seq in [65535u16, 0] {
@@ -2116,7 +2150,7 @@ mod tests {
         // Linux cuts the datagram short.
         let mut buf = [0u8; 256 * RECV_BATCH];
         let mut t = TaskState { media: Default::default(), playback: [None, None, None, None], idle_pass: None, ended: false };
-        t.media[0].sock = Some(media);
+        t.media[0].sock = Some(media.into());
         let stream = Stream::new(vec![1; 160], -1, media::codec(0, None).unwrap(), peer_addr, 1);
         t.apply(Cmd::Stream { call: 0, video: false, stream, check: None, end: None }, &mut buf);
         let due = t.media[0].stream.as_ref().unwrap().next;
