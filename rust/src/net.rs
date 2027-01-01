@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::websocket::{Event, WebSocket};
+use crate::x509v1::{self, readable};
 
 /// SIPP_MAX_MSG_SIZE - 1: the longest WebSocket message or handshake.
 const WS_MAX_MESSAGE: usize = 65535;
@@ -341,10 +342,10 @@ impl ServerCertVerifier for AnyCertificate {
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(&self, msg: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(msg, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(msg, &readable(cert), dss, &self.0.signature_verification_algorithms)
     }
     fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(msg, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(msg, &readable(cert), dss, &self.0.signature_verification_algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
@@ -454,6 +455,9 @@ fn connecting(e: &io::Error) -> bool {
     cfg!(windows) && e.kind() == ErrorKind::NotConnected
 }
 
+/// webpki checks no chain with a version 1 certificate but for its root.
+const V1_WITH_CA: &str = "the peer's certificate is not X.509 version 3: sipp-rs checks it against -tls_ca only if that file holds it";
+
 /// rustls' handshake step: as far as the socket lets it go.
 fn rustls_step<D>(conn: &mut rustls::ConnectionCommon<D>, sock: &mut TcpStream) -> Step {
     while conn.is_handshaking() {
@@ -465,8 +469,10 @@ fn rustls_step<D>(conn: &mut rustls::ConnectionCommon<D>, sock: &mut TcpStream) 
             // SSL_ERROR_SYSCALL's strerror(), or OpenSSL's SSL_ERROR_SSL
             // (for a peer that hangs up too).
             Err(e) => {
+                let refused = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
                 let why = match e.raw_os_error() {
                     Some(_) => os_error(&e),
+                    None if refused.is_some_and(x509v1::is_version_error) => V1_WITH_CA.into(),
                     None => "SSL protocol error. SSL I/O function returned SSL_ERROR_SSL".into(),
                 };
                 return Step::Failed(why, e.raw_os_error().unwrap_or(0));
@@ -533,10 +539,10 @@ impl ServerCertVerifier for ChainOnly {
         }
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls12_signature(m, c, d)
+        self.0.verify_tls12_signature(m, &readable(c), d)
     }
     fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls13_signature(m, c, d)
+        self.0.verify_tls13_signature(m, &readable(c), d)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.supported_verify_schemes()
@@ -576,10 +582,10 @@ impl rustls::server::danger::ClientCertVerifier for ClientChain {
         }
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls12_signature(m, c, d)
+        self.0.verify_tls12_signature(m, &readable(c), d)
     }
     fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls13_signature(m, c, d)
+        self.0.verify_tls13_signature(m, &readable(c), d)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.supported_verify_schemes()
@@ -658,12 +664,17 @@ impl Tls {
                     Ok(iter) => iter.collect::<Result<Vec<_>, _>>().ok().filter(|c| !c.is_empty()).ok_or_else(|| chain_failed("error:0480006C:PEM routines::no start line".into())),
                     Err(_) => Err(chain_failed("error:0480006C:PEM routines::no start line".into())),
                 }?;
-                Some((certs, PrivateKeyDer::from_pem_file(key).map_err(|_| NO_KEY.to_string())?))
+                let key = PrivateKeyDer::from_pem_file(key).map_err(|_| NO_KEY.to_string())?;
+                let certified = x509v1::certified_key(certs, key, &provider).map_err(|e| match e {
+                    rustls::Error::InvalidCertificate(e) => format!("TLS certificate {cert}: {e:?}"),
+                    _ => NO_KEY.to_string(),
+                })?;
+                Some(Arc::new(rustls::sign::SingleCertAndKey::from(certified)))
             }
             None => None,
         };
         let mut client = match &ours {
-            Some((certs, k)) => builder.with_client_auth_cert(certs.clone(), k.clone_key()).map_err(|_| NO_KEY.to_string())?,
+            Some(ours) => builder.with_client_cert_resolver(ours.clone()),
             None => builder.with_no_client_auth(),
         };
         client.key_log = Arc::new(rustls::KeyLogFile::new());
@@ -686,7 +697,7 @@ impl Tls {
             None => builder.with_no_client_auth(),
         };
         let mut config = match ours {
-            Some((certs, key)) => builder.with_single_cert(certs, key).map_err(|_| NO_KEY.to_string())?,
+            Some(ours) => builder.with_cert_resolver(ours),
             None => builder.with_cert_resolver(Arc::new(NoCertificate)),
         };
         config.key_log = Arc::new(rustls::KeyLogFile::new());
@@ -2046,6 +2057,48 @@ mod tests {
         assert_eq!(frame(&two[39..]), Some((0, 21)));
         assert_eq!(frame(b"A x SIP/2.0\r\nContent-Length: 3\r\n\r\nab"), None);
         assert_eq!(frame(b"A x SIP/2.0\r\n"), None);
+    }
+
+    /// The regression test's version 1 certificate and its key.
+    const V1: (&str, &str) = (
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../regress/tls-x509-v1/cert.pem"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../regress/tls-x509-v1/key.pem"),
+    );
+
+    /// A handshake between a client and a server of these options: how it
+    /// went for each, which a byte from the server confirms.
+    fn tls_handshake(client: &TlsOptions, server: &TlsOptions) -> (Result<(), String>, Result<(), String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let (client, server) = (Tls::new(Some(V1), false, client).unwrap(), Tls::new(Some(V1), true, server).unwrap());
+        let accepted = std::thread::spawn(move || {
+            let mut stream = server.stream(listener.accept().unwrap().0, None).map_err(|(e, _)| e)?;
+            stream.write_all(b"x").map_err(|e| e.to_string())
+        });
+        let connected = client.stream(TcpStream::connect(to).unwrap(), Some(to.ip())).map_err(|(e, _)| e);
+        let connected = connected.and_then(|mut stream| stream.read(&mut [0]).map(|_| ()).map_err(|e| e.to_string()));
+        (connected, accepted.join().unwrap())
+    }
+
+    #[test]
+    fn v1_certificates() {
+        // A CA that did not sign it: another certificate of the same name.
+        let other = std::env::temp_dir().join(format!("sipp-rs-v1-ca-{}", std::process::id()));
+        std::fs::write(&other, include_str!("../../regress/tls-x509-v1/other-ca.pem")).unwrap();
+        for version in [1.2, 1.3] {
+            let opts = |ca: Option<&str>| TlsOptions { ca: ca.map(Into::into), version: Some(version), handshake_timeout: Duration::from_secs(5), crl: None };
+            let other = other.to_str().unwrap();
+            assert_eq!(tls_handshake(&opts(None), &opts(None)), (Ok(()), Ok(())), "{version}");
+            // In the peer's -tls_ca itself.
+            assert_eq!(tls_handshake(&opts(Some(V1.0)), &opts(Some(V1.0))), (Ok(()), Ok(())), "{version}");
+            let refused = |by: &str| Err(format!("Error in {by}: {V1_WITH_CA}"));
+            assert_eq!(tls_handshake(&opts(Some(other)), &opts(None)).0, refused("SSL_connect"), "{version}");
+            assert_eq!(tls_handshake(&opts(None), &opts(Some(other))).1, refused("SSL_accept"), "{version}");
+        }
+        // V1's key is not that of the other certificate.
+        let e = Tls::new(Some((other.to_str().unwrap(), V1.1)), true, &TlsOptions::default()).err();
+        assert_eq!(e.as_deref(), Some("TLS_init_context: SSL_CTX_use_PrivateKey_file failed"));
+        std::fs::remove_file(&other).unwrap();
     }
 
     #[test]

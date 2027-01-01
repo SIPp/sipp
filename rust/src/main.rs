@@ -49,6 +49,7 @@ mod tls_openssl;
 mod vars;
 mod websocket;
 mod wizard;
+mod x509v1;
 
 use call::{Call, Config, Control, Defaults, Env, Outcome, Rng};
 use stat::Stats;

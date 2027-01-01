@@ -1,0 +1,22 @@
+#!/bin/sh
+# This regression test is a part of SIPp.
+# X.509 version 1 certificates, which some openssl versions make without
+# being asked to, work on both sides, over TLS 1.2 and 1.3; with -tls_ca
+# too, when its file holds the peer's certificate itself.
+. "`dirname "$0"`/../functions"; init
+
+"`get_sipp`" -v | grep -q TLS || skip "no TLS"
+
+tls="-t l1 -tls_cert cert.pem -tls_key key.pem -i 127.0.0.1 -m 1"
+for version in 1.2 1.3; do
+    for ca in "" "-tls_ca cert.pem"; do
+        sippbg -sn uas $tls $ca -tls_version $version -p 33400 -timeout 10
+        sippfg -sn uac $tls $ca -tls_version $version -p 33401 \
+            127.0.0.1:33400 -timeout 5 -timeout_error >/dev/null 2>&1
+        status=$?
+        wait $pid
+        test $status -eq 0 ||
+            fail "UAC with TLS $version $ca failed with $status"
+    done
+done
+ok

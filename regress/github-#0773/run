@@ -21,8 +21,11 @@ trap 'rm -rf "$certs"' EXIT
     openssl x509 -req -in int.csr -CA root.pem -CAkey root.key \
         -extfile int.ext -out int.pem -days 1 &&
     openssl req $ec -keyout leaf.key -out leaf.csr -subj /CN=leaf &&
+    # An extension, for OpenSSL 3.0 to make it X.509 v3: sipp-rs checks no
+    # v1 certificate against its CA.
+    echo 'keyUsage=digitalSignature' >leaf.ext &&
     openssl x509 -req -in leaf.csr -CA int.pem -CAkey int.key \
-        -out leaf.pem -days 1 &&
+        -extfile leaf.ext -out leaf.pem -days 1 &&
     cat leaf.pem int.pem >chain.pem
 ) >/dev/null 2>&1 || fail "cannot create the certificates"
 
