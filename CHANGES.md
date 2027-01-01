@@ -17,6 +17,9 @@ marked **Breaking**.
   behind NAT; what may be of another call is dropped. New keywords
   `[rtpstream_audio_ssrc]` and `[rtpstream_video_ssrc]` give the peer our
   SSRCs. sipp-rs has them too
+- `-pcap_call_ssrc`: `play_pcap_audio`, `play_pcap_video` and `play_dtmf`
+  send the call's own SSRC, the one these keywords give, rather than the
+  captured one, which is the same in every call. sipp-rs has it too
 - SRTP: the AEAD_AES_128_GCM and AEAD_AES_256_GCM suites of RFC 7714 for
   `a=crypto` lines (`[cryptosuiteaesgcm128_1audio]`, `...256_2video` and so on):
   a 12-byte master salt, the RTP header as associated data and a 16-byte

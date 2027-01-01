@@ -137,6 +137,8 @@ else the crate's. `[sipp_version]` drops the `v`, as C does.
 - **RTP:**
   - `-rtp_shared_port`: all calls' audio on one port and video on another,
     as SIPp's; `[rtpstream_audio_ssrc]` and `[rtpstream_video_ssrc]`;
+  - `-pcap_call_ssrc`: these SSRCs in audio and video pcap plays and
+    `play_dtmf` too, as SIPp's;
   - `<exec rtp_stream="file,loops,payload,codec">` plays a file as RTP to
     the peer's SDP address: PCMU, PCMA, G722 or G729, one packet every
     20 ms, from a per-call port allocated from `-min_rtp_port` as SIPp does

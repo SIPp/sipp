@@ -65,6 +65,8 @@ pub struct Config {
     pub client: bool,
     /// The first call's audio SSRC: 0xCA110000, or random (-random_base_ssrc).
     pub ssrc_base: u32,
+    /// -pcap_call_ssrc: the audio and video plays have the call's SSRCs.
+    pub pcap_call_ssrc: bool,
     /// -audiotolerance, -videotolerance: the share of failed echoes that
     /// fails a pattern check.
     pub audio_tolerance: f64,
@@ -1085,6 +1087,12 @@ impl Call {
                 env.control.fatal = Some(e);
                 return;
             }
+        };
+        let player = match kind {
+            PcapMedia::Audio | PcapMedia::Video if env.cfg.pcap_call_ssrc => {
+                player.with_ssrc(Self::ssrc(env.cfg, self.number, kind == PcapMedia::Video))
+            }
+            _ => player,
         };
         // No address for it yet, or none of the media's IP version: SIPp
         // plays to nowhere, without a word.
@@ -3704,6 +3712,7 @@ mod tests {
                     rfc3339: false,
                     client,
                     ssrc_base: 0xCA11_0000,
+                    pcap_call_ssrc: false,
                     rtcheck_loose: false,
                     audio_tolerance: 1.0,
                     video_tolerance: 1.0,

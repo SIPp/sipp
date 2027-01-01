@@ -751,6 +751,7 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
     let mut scenario_dir = std::path::PathBuf::new();
     let (mut ip, mut port, mut service) = (None::<String>, None, "service".to_string());
     let mut rtp_shared_port = false;
+    let mut pcap_call_ssrc = false;
     let (mut min_rtp_port, mut max_rtp_port, mut rtp_echo) = (6000u16, 65535u16, false);
     let (mut remote, mut max_calls, mut rate, mut rate_period_ms, mut limit, mut pause_ms) =
         (None, None, 10.0, 1000, usize::MAX, 0);
@@ -903,6 +904,7 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
             "-max_rtp_port" => max_rtp_port = num(arg, val()?)?,
             "-rtp_echo" => rtp_echo = true,
             "-rtp_shared_port" => rtp_shared_port = true,
+            "-pcap_call_ssrc" => pcap_call_ssrc = true,
             "-m" => max_calls = Some(num(arg, val()?)?),
             "-m_csv" => max_calls_csv = true,
             "-r" => {
@@ -1556,6 +1558,7 @@ fn parse_args(argv: &[String]) -> Result<Args, ArgsError> {
             audio_tolerance,
             video_tolerance,
             // On a shared port, one that is not a peer SIPp's.
+            pcap_call_ssrc,
             ssrc_base: if random_base_ssrc || rtp_shared_port { call::Rng::new(seed_now()).next_u32() >> 1 } else { 0xCA11_0000 },
             scenario_dir,
             has_media,

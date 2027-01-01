@@ -160,7 +160,8 @@ Keyword list
   ``rtp_stream`` sends, in decimal, for an ``a=ssrc`` line of the SDP
   (:RFC:`5576`): ``a=ssrc:[rtpstream_audio_ssrc] cname:sipp``. A peer with
   one RTP port for all calls needs it to tell SIPp's calls apart when
-  they share a port too (``-rtp_shared_port``).
+  they share a port too (``-rtp_shared_port``). With ``-pcap_call_ssrc``,
+  the audio and video PCAP plays and play_dtmf send them too.
 
 .. note::
   ``rtp_stream`` and the ``play_pcap_*`` actions use different ports, so

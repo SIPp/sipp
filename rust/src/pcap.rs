@@ -343,6 +343,47 @@ pub struct Player {
     sport: u16,
     /// A packet the socket could not take, tried again then.
     retry: Option<Instant>,
+    /// -pcap_call_ssrc: what its SSRCs change with, 0 to send them as
+    /// captured.
+    ssrc_change: u32,
+}
+
+/// RTP version 2 with its header.
+fn is_rtp(payload: &[u8]) -> bool {
+    payload.len() >= 12 && payload[0] >> 6 == 2
+}
+
+/// RTCP by its packet type, on the port of RTP too (RFC 5761 4).
+fn is_rtcp(payload: &[u8]) -> bool {
+    payload.len() >= 8 && payload[0] >> 6 == 2 && (192..=223).contains(&payload[1])
+}
+
+/// SIPp's pcap_ssrc_change(): what to change the SSRCs of a capture with
+/// for that of its first RTP packet to be `ssrc`; 0 if it has no RTP.
+fn ssrc_change(pcap: &Pcap, ssrc: u32) -> u32 {
+    let rtp = pcap.packets.iter().map(|p| &p.payload).find(|p| is_rtp(p) && !is_rtcp(p));
+    rtp.map_or(0, |p| u32::from_be_bytes(p[8..12].try_into().unwrap()) ^ ssrc)
+}
+
+/// SIPp's pcap_change_ssrc(): the SSRC of an RTP packet, or the sender's
+/// of each packet of an RTCP one.
+fn change_ssrc(mut payload: &mut [u8], change: u32) {
+    let xor = |at: &mut [u8]| at.iter_mut().zip(change.to_be_bytes()).for_each(|(b, c)| *b ^= c);
+    if !is_rtcp(payload) {
+        if is_rtp(payload) {
+            xor(&mut payload[8..12]);
+        }
+        return;
+    }
+    // Each packet of a compound one has its length, in words less one.
+    while is_rtcp(payload) {
+        let size = 4 * (usize::from(u16::from_be_bytes([payload[2], payload[3]])) + 1);
+        if size < 8 || size > payload.len() {
+            return;
+        }
+        xor(&mut payload[4..8]);
+        payload = &mut payload[size..];
+    }
 }
 
 impl Player {
@@ -350,7 +391,13 @@ impl Player {
     /// socket to send it from.
     pub fn new(pcap: Arc<Pcap>, from: SocketAddr, to: SocketAddr) -> Result<Player, String> {
         check_raw(from.ip())?;
-        Ok(Player { pcap, start: Instant::now(), next: 0, to, src: from.ip(), sport: from.port(), retry: None })
+        Ok(Player { pcap, start: Instant::now(), next: 0, to, src: from.ip(), sport: from.port(), retry: None, ssrc_change: 0 })
+    }
+
+    /// -pcap_call_ssrc: plays with the SSRC of its call.
+    pub fn with_ssrc(mut self, ssrc: u32) -> Player {
+        self.ssrc_change = ssrc_change(&self.pcap, ssrc);
+        self
     }
 
     /// Starts on the next multiple of PLAY_SLOT on the playback thread's
@@ -386,7 +433,7 @@ impl Player {
         while let Some(p) = self.pcap.packets.get(self.next).filter(|p| in_ms(self.start + p.at) <= now) {
             let diff = p.dport.wrapping_sub(self.pcap.base);
             let dport = self.to.port().wrapping_add(diff);
-            let packet = ip_udp(self.src, self.sport.wrapping_add(diff), SocketAddr::new(self.to.ip(), dport), &p.payload);
+            let packet = ip_udp(self.src, self.sport.wrapping_add(diff), SocketAddr::new(self.to.ip(), dport), &p.payload, self.ssrc_change);
             match raw.send_to(&packet, &SockAddr::from(SocketAddr::new(self.to.ip(), 0))) {
                 Ok(_) => count_sent(p.payload.len()),
                 // A full send buffer, which all the plays share: the
@@ -425,7 +472,7 @@ fn in_ms(t: Instant) -> Instant {
 /// IPPROTO_RAW socket sends it: the kernel fills in the IPv4 checksum
 /// and ID. No UDP checksum over IPv4; over IPv6, where it is required,
 /// ours. An IPv4 address to or from IPv6 goes as its mapped IPv6 one.
-fn ip_udp(src: IpAddr, sport: u16, to: SocketAddr, payload: &[u8]) -> Vec<u8> {
+fn ip_udp(src: IpAddr, sport: u16, to: SocketAddr, payload: &[u8], ssrc_change: u32) -> Vec<u8> {
     let len = 8 + payload.len();
     let mut packet = Vec::with_capacity(40 + len);
     let v6 = |ip: IpAddr| match ip {
@@ -454,6 +501,9 @@ fn ip_udp(src: IpAddr, sport: u16, to: SocketAddr, payload: &[u8]) -> Vec<u8> {
     packet.extend_from_slice(&(len as u16).to_be_bytes());
     packet.extend_from_slice(&[0, 0]);
     packet.extend_from_slice(payload);
+    if ssrc_change != 0 {
+        change_ssrc(&mut packet[udp + 8..], ssrc_change);
+    }
     if udp == 40 {
         // Over the pseudo-header: the addresses, the length and the protocol.
         let words = |b: &[u8]| b.chunks(2).map(|w| u32::from(w[0]) << 8 | u32::from(*w.get(1).unwrap_or(&0))).sum::<u32>();
@@ -600,6 +650,33 @@ mod tests {
         f.extend_from_slice(&ethertype.to_be_bytes());
         f.extend(l3);
         f
+    }
+
+    #[test]
+    fn ssrc_of_the_call() {
+        let rtp = |ssrc: u32| [&[0x80, 8, 0, 1, 0, 0, 0, 0][..], &ssrc.to_be_bytes(), &[0xd5]].concat();
+        let packet = |payload| Packet { at: Duration::ZERO, dport: 4000, payload };
+        let report = vec![0x80, 200, 0, 2, 9, 9, 9, 9, 0, 0, 0, 0];
+        let mut pcap = Pcap { packets: vec![packet(report), packet(vec![1, 2])], base: 4000 };
+        assert_eq!(ssrc_change(&pcap, 0xca11_0002), 0);
+        pcap.packets.extend([packet(rtp(0x1122_3344)), packet(rtp(0x1122_3345))]);
+        let change = ssrc_change(&pcap, 0xca11_0002);
+        assert_eq!(change, 0x1122_3344 ^ 0xca11_0002);
+
+        let changed = |mut p: Vec<u8>, change| {
+            change_ssrc(&mut p, change);
+            p
+        };
+        assert_eq!(changed(rtp(0x1122_3344), change), rtp(0xca11_0002));
+        // Another stream of the capture stays another one.
+        assert_eq!(changed(rtp(0x1122_3345), change), rtp(0xca11_0003));
+        // Each packet of a compound RTCP one.
+        let rtcp = |b| vec![0x80, 201, 0, 1, b, 2, 3, 4, 0x81, 202, 0, 2, b, 2, 3, 4, 1, 1, 1, 1];
+        assert_eq!(changed(rtcp(0), 0xff00_0000), rtcp(0xff));
+        // Too short, not version 2, and RTCP longer than its packet.
+        for p in [vec![], vec![0x80, 8, 0, 1], vec![1; 20], vec![0x80, 201, 0, 9, 1, 2, 3, 4]] {
+            assert_eq!(changed(p.clone(), u32::MAX), p);
+        }
     }
 
     #[test]
@@ -778,9 +855,9 @@ mod tests {
     #[test]
     fn ip_headers() {
         let to = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 6000);
-        let v4 = ip_udp("10.0.0.1".parse().unwrap(), 5000, to("10.0.0.2"), b"abc");
+        let v4 = ip_udp("10.0.0.1".parse().unwrap(), 5000, to("10.0.0.2"), b"abc", 0);
         assert_eq!(v4, [&[0x45, 0, 0, 31, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2][..], &[0x13, 0x88, 0x17, 0x70, 0, 11, 0, 0], b"abc"].concat());
-        let v6 = ip_udp("fe80::1".parse().unwrap(), 5000, to("fe80::2"), b"abc");
+        let v6 = ip_udp("fe80::1".parse().unwrap(), 5000, to("fe80::2"), b"abc", 0);
         assert_eq!((v6.len(), &v6[..8], &v6[40..46]), (51, &[0x60, 0, 0, 0, 0, 11, 17, 64][..], &[0x13, 0x88, 0x17, 0x70, 0, 11][..]));
         // Over the pseudo-header, the sum with the checksum is all ones.
         let mut sum: u32 = v6[8..40].chunks(2).chain(v6[40..].chunks(2)).map(|w| u32::from(w[0]) << 8 | u32::from(*w.get(1).unwrap_or(&0))).sum::<u32>() + 11 + 17;
