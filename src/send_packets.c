@@ -198,6 +198,7 @@ static int send_packet(int sock, const play_args_t* play, const pcap_pkt* pkt_in
     char buffer[sizeof(struct ip6_hdr) + PCAP_MAXPACKET];
     size_t header_len = 0;
     int temp_sum;
+    int ssrc_sum = 0;
 
 #ifdef SEND_IP_HEADER
     header_len = media_ip_is_ipv6 ? sizeof(struct ip6_hdr) : sizeof(struct ip);
@@ -219,23 +220,24 @@ static int send_packet(int sock, const play_args_t* play, const pcap_pkt* pkt_in
 
     udp = (struct udphdr *)(buffer + header_len);
     memcpy(udp, pkt_index->data, pkt_index->pktlen);
+    if (play->ssrc_change && pkt_index->pktlen > sizeof(*udp)) {
+        ssrc_sum = pcap_change_ssrc((uint8_t *)(udp + 1), pkt_index->pktlen - sizeof(*udp), play->ssrc_change);
+    }
     port_diff = ntohs(udp->uh_dport) - play->pcap->base;
     /* modify UDP ports */
     udp->uh_sport = htons(port_diff + ntohs(*from_port));
     udp->uh_dport = htons(port_diff + ntohs(*to_port));
 
     if (!media_ip_is_ipv6) {
-        temp_sum = checksum_carry(
-                pkt_index->partial_check +
-                check((uint16_t *) &(((const struct sockaddr_in *)(const void *) from)->sin_addr.s_addr), 4) +
-                check((uint16_t *) &(((const struct sockaddr_in *)(const void *) to)->sin_addr.s_addr), 4) +
-                check((uint16_t *) &udp->uh_sport, 4));
+        temp_sum =
+            checksum_carry(pkt_index->partial_check + ssrc_sum +
+                           check((uint16_t *)&(((const struct sockaddr_in *)(const void *)from)->sin_addr.s_addr), 4) +
+                           check((uint16_t *)&(((const struct sockaddr_in *)(const void *)to)->sin_addr.s_addr), 4) +
+                           check((uint16_t *)&udp->uh_sport, 4));
     } else {
-        temp_sum = checksum_carry(
-                pkt_index->partial_check +
-                check((uint16_t *) &(from6.sin6_addr.s6_addr), 16) +
-                check((uint16_t *) &(to6.sin6_addr.s6_addr), 16) +
-                check((uint16_t *) &udp->uh_sport, 4));
+        temp_sum =
+            checksum_carry(pkt_index->partial_check + ssrc_sum + check((uint16_t *)&(from6.sin6_addr.s6_addr), 16) +
+                           check((uint16_t *)&(to6.sin6_addr.s6_addr), 16) + check((uint16_t *)&udp->uh_sport, 4));
     }
 #if !defined(_HPUX_LI) && defined(__HPUX)
     udp->uh_sum = (temp_sum>>16)+((temp_sum & 0xffff)<<16);

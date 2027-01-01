@@ -45,6 +45,12 @@ extern "C" {
     int check(uint16_t*, int);
     uint16_t checksum_carry(int);
     int prepare_pkts(const char*, pcap_pkts*);
+    /* What to change the SSRCs of a capture with (pcap_change_ssrc()) for
+     * that of its first RTP packet to be ssrc: 0 if it has no RTP */
+    uint32_t pcap_ssrc_change(const pcap_pkts *pkts, uint32_t ssrc);
+    /* Change the SSRC of an RTP packet, or the sender's of each packet of
+     * an RTCP one; returns what to add to the sum of its checksum */
+    int pcap_change_ssrc(uint8_t *payload, size_t len, uint32_t change);
     const char* parse_dtmf(char* args, unsigned long* tone_len, uint8_t* payload_type);
     int prepare_dtmf(const char* digits, unsigned long tone_len, uint8_t payload_type,
                      pcap_pkts*, uint16_t start_seq_no);

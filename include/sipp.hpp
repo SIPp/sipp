@@ -213,6 +213,8 @@ MAYBE_EXTERN double             rate                    DEFVAL(DEFAULT_RATE);
 MAYBE_EXTERN bool               rate_set                DEFVAL(false);
 /* A scenario plays pcap or DTMF: only then do calls keep where plays go */
 MAYBE_EXTERN bool               pcap_plays              DEFVAL(false);
+/* -pcap_call_ssrc: pcap and DTMF plays have the SSRC of their call */
+MAYBE_EXTERN bool pcap_call_ssrc DEFVAL(false);
 MAYBE_EXTERN double             rate_scale              DEFVAL(DEFAULT_RATE_SCALE);
 MAYBE_EXTERN int                rate_increase           DEFVAL(0);
 MAYBE_EXTERN int                rate_max                DEFVAL(0);
@@ -299,6 +301,8 @@ MAYBE_EXTERN double             audiotolerance          DEFVAL(1.0);
 MAYBE_EXTERN double             videotolerance          DEFVAL(1.0);
 
 MAYBE_EXTERN bool               rtp_echo_enabled        DEFVAL(0);
+/* -rtp_shared_port: one RTP port for all calls */
+MAYBE_EXTERN bool rtp_shared_port DEFVAL(false);
 MAYBE_EXTERN std::string media_ip; /* also used for hostnames */
 MAYBE_EXTERN int                media_port              DEFVAL(0);
 MAYBE_EXTERN size_t             media_bufsize           DEFVAL(2048);

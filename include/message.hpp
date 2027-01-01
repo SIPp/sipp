@@ -92,6 +92,8 @@ typedef enum {
     E_Message_Custom,
     E_Message_RTPStream_Audio_Port,
     E_Message_RTPStream_Video_Port,
+    E_Message_RTPStream_Audio_SSRC,
+    E_Message_RTPStream_Video_SSRC,
     E_Message_CryptoTag1Audio,
     E_Message_CryptoTag2Audio,
     E_Message_CryptoSuiteAesCm128Sha1801Audio,

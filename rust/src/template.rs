@@ -54,6 +54,8 @@ pub enum Kw {
     Date,
     RtpstreamAudioPort,
     RtpstreamVideoPort,
+    /// The SSRC of the call's audio or video rtp_stream.
+    RtpstreamSsrc { video: bool },
     /// SDP crypto: [cryptotag1audio], [cryptosuite...2video], [cryptokeyparams1audio], ...
     Crypto(Crypto),
     /// [last_Via:] and friends: the named header of the last message received.
@@ -107,6 +109,8 @@ pub struct Ctx<'a> {
     /// The call's RTP socket ports, for [rtpstream_audio_port] and [rtpstream_video_port].
     pub rtp_port: u16,
     pub rtp_video_port: u16,
+    /// For [rtpstream_audio_ssrc] and [rtpstream_video_ssrc].
+    pub rtp_ssrcs: [u32; 2],
     /// Audio and video SRTP state, for the crypto keywords.
     pub crypto: Option<[&'a MediaCrypto; 2]>,
     pub ipv6: bool,
@@ -392,6 +396,8 @@ fn keyword(full: &str, keys: &HashMap<String, String>) -> Result<Part, String> {
         "date" => Kw::Date,
         "rtpstream_audio_port" => Kw::RtpstreamAudioPort,
         "rtpstream_video_port" => Kw::RtpstreamVideoPort,
+        "rtpstream_audio_ssrc" => Kw::RtpstreamSsrc { video: false },
+        "rtpstream_video_ssrc" => Kw::RtpstreamSsrc { video: true },
         _ => {
             if let Some(c) = crypto_keyword(name) {
                 Kw::Crypto(c)
@@ -983,6 +989,7 @@ fn write_value(kw: &Kw, offset: i64, c: &Ctx, out: &mut String) {
         Kw::Date => *out += &crate::log::http_date(),
         Kw::RtpstreamAudioPort => num(out, c.rtp_port.into()),
         Kw::RtpstreamVideoPort => num(out, c.rtp_video_port.into()),
+        Kw::RtpstreamSsrc { video } => num(out, c.rtp_ssrcs[*video as usize].into()),
         Kw::Crypto(k) => {
             let Some(media) = c.crypto.map(|m| m[k.video as usize]) else { return };
             let slot = media.tx[k.slot].as_ref();
@@ -1136,6 +1143,7 @@ mod tests {
             media_port: 6000,
             rtp_port: 6002,
             rtp_video_port: 6004,
+            rtp_ssrcs: [0xCA11_0000, 0xCA11_0001],
             crypto: None,
             ipv6: false,
             transport: "UDP",
@@ -1261,7 +1269,7 @@ mod tests {
         let vars = Vars::default();
         let ctx = Ctx {
             service: "svc", remote_ip: "10.0.0.2", remote_port: 5060, local_ip: "10.0.0.1", local_port: 5070,
-            media_ip: IpAddr::from([10, 0, 0, 1]), media_ip_text: "10.0.0.1", media_port: 6000, rtp_port: 0, rtp_video_port: 0, crypto: None, ipv6: false, transport: "UDP", pid: 1, call_number: 1, users: None, user_id: 0, call_id: "1-1@h",
+            media_ip: IpAddr::from([10, 0, 0, 1]), media_ip_text: "10.0.0.1", media_port: 6000, rtp_port: 0, rtp_video_port: 0, rtp_ssrcs: [0; 2], crypto: None, ipv6: false, transport: "UDP", pid: 1, call_number: 1, users: None, user_id: 0, call_id: "1-1@h",
             msg_index: 0, cseq: 1, last_recv: None, remote_host: "", server_ip: None, rfc3339: false, peer_tag: None, routes: None, next_url: "", vars: &vars,
             inject: Some((&inject, &lines)), auth: Some(&auth), tdmmap: None, bye_after_peer_request: false,
         };

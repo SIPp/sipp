@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 
 #include "rtpprobe.hpp"
+#include "rtpshared.hpp"
 
 #ifdef PCAPPLAY
 #include "send_packets.h"
@@ -163,6 +164,12 @@ struct taskentry_t
     std::atomic<int>     video_rtp_socket{-1};
     std::atomic<int>     video_rtcp_socket{-1};
 
+    /* -rtp_shared_port: the audio and video on the ports of all calls,
+     * whose sockets the RTP ones above then are, and the SSRCs the peer
+     * signalled for them, under the mutex */
+    RtpSharedStream *shared[2] = {nullptr, nullptr};
+    std::vector<uint32_t> remote_ssrcs[2];
+
     /* audio/video SRTP echo activity indicators */
     int                  audio_srtp_echo_active;
     int                  video_srtp_echo_active;
@@ -273,6 +280,9 @@ int rtpstream_get_local_audioport(rtpstream_callinfo_t *callinfo);
 int rtpstream_get_local_videoport(rtpstream_callinfo_t *callinfo);
 void rtpstream_set_remote(rtpstream_callinfo_t* callinfo, const char* audio_ip, int audio_port,
                           const char* video_ip, int video_port);
+/* -rtp_shared_port: the SSRCs of the a=ssrc lines of the peer's SDP */
+void rtpstream_set_remote_ssrcs(rtpstream_callinfo_t *callinfo, const std::vector<uint32_t> &audio,
+                                const std::vector<uint32_t> &video);
 
 int rtpstream_set_srtp_audio_local(rtpstream_callinfo_t *callinfo, SrtpInfoParams &p);
 int rtpstream_set_srtp_audio_remote(rtpstream_callinfo_t *callinfo, SrtpInfoParams &p);

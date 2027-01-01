@@ -707,6 +707,11 @@ struct sipp_option options_table[] = {
     {"min_rtp_port", "Minimum port number for RTP socket range.", SIPP_OPTION_INT, &min_rtp_port, 1},
     {"max_rtp_port", "Maximum port number for RTP socket range.", SIPP_OPTION_INT, &max_rtp_port, 1},
     {"mp", "Sets -min_rtp_port for backwards compatibility.", SIPP_OPTION_INT, &min_rtp_port, 1},
+    {"rtp_shared_port", "Use one local port for the audio RTP of all calls, the first free one from -min_rtp_port, and one for the video, from two above it, each with the next port for RTCP, rather than ports for each call.\n"
+     "A received packet is of the call whose peer signalled its source address in the SDP; of calls whose peers have the same address, or none, the one whose SSRC it has (a=ssrc). Others are dropped. Implies -random_base_ssrc.",
+     SIPP_OPTION_SETFLAG, &rtp_shared_port, 1},
+    {"pcap_call_ssrc", "Send play_pcap_audio and play_dtmf with the SSRC [rtpstream_audio_ssrc] gives, and play_pcap_video with that of [rtpstream_video_ssrc], which each call has its own of, rather than with the captured SSRC, the same in every call. Not for captured SRTP, whose authentication it breaks.",
+     SIPP_OPTION_SETFLAG, &pcap_call_ssrc, 1},
     {"rtp_payload", "RTP default payload type.", SIPP_OPTION_INT, &rtp_default_payload, 1},
     {"rtp_threadtasks", "RTP number of playback tasks (calls) per thread (default: 50).", SIPP_OPTION_INT, &rtp_tasks_per_thread, 1},
     {"rtp_buffsize", "Set the rtp socket send/receive buffer size.", SIPP_OPTION_INT, &rtp_buffsize, 1},
@@ -2501,8 +2506,8 @@ int main(int argc, char *argv[])
         lua_script_load(argv[argiLuaFile]);
     }
 
-    /* generate random ssrc */
-    if (random_base_ssrc) {
+    /* generate random ssrc: on a shared port, one that is not a peer SIPp's */
+    if (random_base_ssrc || rtp_shared_port) {
         global_ssrc_id = rand();
     } else {
         global_ssrc_id = 0xCA110000;
@@ -2758,7 +2763,7 @@ int main(int argc, char *argv[])
         }
 
         // An rtp_stream takes two sockets per call, RTP and RTCP.
-        if ((2 * open_calls_allowed + max_sockets_needed) > rlimit.rlim_cur) {
+        if (!rtp_shared_port && (2 * open_calls_allowed + max_sockets_needed) > rlimit.rlim_cur) {
             WARNING("Maximum number of open sockets (%d) plus two per open call (%d) "
                     "should be less than the maximum number of open files (%lu) to "
                     "allow for media support. Tune this with the `ulimit` command, "

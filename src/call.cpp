@@ -563,6 +563,35 @@ static std::string sdp_media_remote(std::string_view sdp, std::string_view prefi
     return host;
 }
 
+/* The SSRCs of the a=ssrc lines (RFC 5576) of the media of a kind, of the
+ * m-line sdp_media_remote() takes */
+static std::vector<uint32_t> sdp_media_ssrcs(const char *msg, std::string_view prefix)
+{
+    std::vector<uint32_t> ssrcs;
+    const char *body = strstr(msg, "\r\n\r\n");
+    if (!body) {
+        return ssrcs;
+    }
+    const std::string_view sdp(body + 2);
+    size_t pos = 0;
+    std::string_view section;
+    if (!sdp_media_port(sdp, prefix, pos, section) && !sdp_media_port(sdp, prefix, pos, section)) {
+        return ssrcs;
+    }
+    static constexpr std::string_view attribute = "\na=ssrc:";
+    size_t at = 0;
+    while ((at = section.find(attribute, at)) != std::string_view::npos) {
+        at += attribute.size();
+        uint32_t ssrc;
+        /* each has a line per attribute of the source */
+        if (std::from_chars(section.data() + at, section.data() + section.size(), ssrc).ec == std::errc() &&
+            std::find(ssrcs.begin(), ssrcs.end(), ssrc) == ssrcs.end()) {
+            ssrcs.push_back(ssrc);
+        }
+    }
+    return ssrcs;
+}
+
 void call::extract_rtp_remote_addr(const char* msg, std::string &audio_host, int &audio_port,
                                    std::string &video_host, int &video_port)
 {
@@ -3184,6 +3213,12 @@ std::string call::buildSendingMessage(SendingMessage *src, int P_index, char *sc
           logSrtpInfo("call::createSendingMessage():  E_Message_RTPStream_Video_Port: %d\n", temp_video_port);
           append_number(out, temp_video_port);
         } break;
+        case E_Message_RTPStream_Audio_SSRC:
+            append_number(out, rtpstream_callinfo.audio_ssrc_id);
+            break;
+        case E_Message_RTPStream_Video_SSRC:
+            append_number(out, rtpstream_callinfo.video_ssrc_id);
+            break;
         case E_Message_Media_IP_Type:
             out += (media_ip_is_ipv6 ? "6" : "4");
             break;
@@ -4343,7 +4378,13 @@ bool call::process_incoming(const char* msg, const struct sockaddr_storage* src,
                 return rejectCall();
             }
 
-            if (hasMedia == 1) {
+            if (rtp_shared_port) {
+                rtpstream_set_remote_ssrcs(&rtpstream_callinfo, sdp_media_ssrcs(msg, SDP_AUDIOPORT_PREFIX),
+                                           sdp_media_ssrcs(msg, SDP_VIDEOPORT_PREFIX));
+            }
+            /* a shared port needs to know where the media comes from, even
+             * when none is sent */
+            if (hasMedia == 1 || rtp_shared_port) {
                 extract_rtp_remote_addr(msg, audio_host, audio_port, video_host, video_port);
                 if ((audio_port == 0) && (video_port == 0)) {
                     WARNING("extract_rtp_remote_addr: no m=audio or m=video or m=image line found in SDP message body");
@@ -5445,6 +5486,13 @@ call::T_ActionResult call::executeAction(const char* msg, message* curmsg)
             } else {
                 play_args->pcap = currentAction->getPcapPkts();
                 play_args->free_pcap_when_done = 0;
+            }
+            play_args->ssrc_change = 0;
+            if (pcap_call_ssrc && play_args->pcap &&
+                (stream == RTPSTREAM_PCAP_AUDIO || stream == RTPSTREAM_PCAP_VIDEO)) {
+                play_args->ssrc_change = pcap_ssrc_change(play_args->pcap, stream == RTPSTREAM_PCAP_VIDEO
+                                                                               ? rtpstream_callinfo.video_ssrc_id
+                                                                               : rtpstream_callinfo.audio_ssrc_id);
             }
 
             /* port number is set in [auto_]media_port interpolation; without
@@ -6831,6 +6879,27 @@ TEST(sdp, good_remote_media_addr_v6) {
     ASSERT_EQ(reference, call.get_audio_addr<struct sockaddr_in6>());
 }
 
+TEST(sdp, media_ssrcs)
+{
+    const char *msg = "INVITE sip:a SIP/2.0\r\n\r\n"
+                      "v=0\r\n"
+                      "c=IN IP4 192.0.2.1\r\n"
+                      "m=audio 0 RTP/AVP 0\r\n"
+                      "a=ssrc:9 cname:a\r\n"
+                      "m=audio 4000 RTP/AVP 0\r\n"
+                      "a=ssrc:4294967295 cname:a\r\n"
+                      "a=ssrc:4294967295 label:x\r\n"
+                      "a=ssrc:12\r\n"
+                      "a=ssrc:4294967296 cname:b\r\n"
+                      "a=ssrc:x\r\n"
+                      "m=video 4002 RTP/AVP 99\r\n"
+                      "a=ssrc-group:FID 1 2\r\n"
+                      "a=ssrc:1 cname:v\r\n";
+    EXPECT_EQ((std::vector<uint32_t>{4294967295u, 12}), sdp_media_ssrcs(msg, SDP_AUDIOPORT_PREFIX));
+    EXPECT_EQ(std::vector<uint32_t>{1}, sdp_media_ssrcs(msg, SDP_VIDEOPORT_PREFIX));
+    EXPECT_TRUE(sdp_media_ssrcs("INVITE sip:a SIP/2.0\r\n\r\nv=0\r\n", SDP_AUDIOPORT_PREFIX).empty());
+}
+
 TEST(sdp, remote_media_addr_of_each_media_section) {
     media_ip_is_ipv6 = false;
     pcap_plays = true;
@@ -6932,6 +7001,86 @@ TEST(extract_cseq_method, long_method_is_truncated) {
     char method[16];
     call::extract_cseq_method(method, sizeof(method), msg.c_str());
     EXPECT_STREQ(std::string(sizeof(method) - 1, 'X').c_str(), method);
+}
+
+/* A captured packet with this UDP payload */
+static std::vector<u_char> captured_packet(const std::vector<u_char> &payload)
+{
+    std::vector<u_char> data(sizeof(struct udphdr));
+    data.insert(data.end(), payload.begin(), payload.end());
+    return data;
+}
+
+/* An RTP packet with this SSRC */
+static std::vector<u_char> rtp_packet(u_char ssrc)
+{
+    return {0x80, 8, 0, 1, 0, 0, 0, 0, 0x11, 0x22, 0x33, ssrc, 0xd5};
+}
+
+TEST(pcap_call_ssrc, change_is_from_the_first_rtp)
+{
+    /* RTCP, then not RTP, then RTP of two streams */
+    std::vector<u_char> data[] = {captured_packet({0x80, 200, 0, 2, 9, 9, 9, 9, 0, 0, 0, 0}), captured_packet({1, 2}),
+                                  captured_packet(rtp_packet(0x44)), captured_packet(rtp_packet(0x45))};
+    pcap_pkt pkts[4] = {};
+    for (int i = 0; i < 4; i++) {
+        pkts[i].data = data[i].data();
+        pkts[i].pktlen = data[i].size();
+    }
+    pcap_pkts pcap = {};
+    pcap.pkts = pkts;
+    pcap.max = pkts + 4;
+    EXPECT_EQ(0x11223344u ^ 0xCA110002u, pcap_ssrc_change(&pcap, 0xCA110002));
+    pcap.max = pkts + 2;
+    EXPECT_EQ(0u, pcap_ssrc_change(&pcap, 0xCA110002));
+}
+
+/* The one's complement sum of data, as the UDP checksum takes it */
+static int sum_words(const std::vector<u_char> &data)
+{
+    int sum = 0;
+    for (size_t i = 0; i + 1 < data.size(); i += 2) {
+        uint16_t word;
+        memcpy(&word, &data[i], sizeof(word));
+        sum += word;
+    }
+    return sum;
+}
+
+/* data with its SSRCs changed, and the sum its checksum gets right */
+static std::vector<u_char> changed_ssrc(std::vector<u_char> data, uint32_t change)
+{
+    const int before = sum_words(data);
+    const int diff = pcap_change_ssrc(data.data(), data.size(), change);
+    EXPECT_EQ(sum_words(data) % 0xffff, (before + diff) % 0xffff);
+    return data;
+}
+
+TEST(pcap_call_ssrc, rtp)
+{
+    const uint32_t change = 0x11223344u ^ 0xCA110002u;
+    std::vector<u_char> expected = rtp_packet(0);
+    const u_char ssrc[] = {0xCA, 0x11, 0x00, 0x02};
+    std::copy(ssrc, ssrc + 4, expected.begin() + 8);
+    EXPECT_EQ(expected, changed_ssrc(rtp_packet(0x44), change));
+    /* another stream of the capture stays another one */
+    expected[11] = 0x03;
+    EXPECT_EQ(expected, changed_ssrc(rtp_packet(0x45), change));
+}
+
+TEST(pcap_call_ssrc, each_packet_of_compound_rtcp)
+{
+    EXPECT_EQ((std::vector<u_char>{0x80, 201, 0, 1, 0xff, 2, 3, 4, 0x81, 202, 0, 2, 0xff, 2, 3, 4, 1, 1, 1, 1}),
+              changed_ssrc({0x80, 201, 0, 1, 0, 2, 3, 4, 0x81, 202, 0, 2, 0, 2, 3, 4, 1, 1, 1, 1}, 0xff000000));
+}
+
+TEST(pcap_call_ssrc, other_packets_are_left)
+{
+    /* too short, not version 2, and RTCP longer than its packet */
+    for (const std::vector<u_char> &data : {std::vector<u_char>{0x80, 8, 0, 1}, std::vector<u_char>(20, 0x01),
+                                            std::vector<u_char>{0x80, 201, 0, 9, 1, 2, 3, 4}, std::vector<u_char>()}) {
+        EXPECT_EQ(data, changed_ssrc(data, 0xffffffff));
+    }
 }
 
 TEST(play_dtmf, payload_type) {

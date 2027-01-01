@@ -60,6 +60,8 @@ struct KeywordMap SimpleKeywords[] = {
     {"media_ip", E_Message_Media_IP},
     {"rtpstream_audio_port", E_Message_RTPStream_Audio_Port},
     {"rtpstream_video_port", E_Message_RTPStream_Video_Port},
+    {"rtpstream_audio_ssrc", E_Message_RTPStream_Audio_SSRC},
+    {"rtpstream_video_ssrc", E_Message_RTPStream_Video_SSRC},
     {"cryptotag1audio", E_Message_CryptoTag1Audio},
     {"cryptotag2audio", E_Message_CryptoTag2Audio},
     {"cryptosuiteaescm128sha1801audio", E_Message_CryptoSuiteAesCm128Sha1801Audio},

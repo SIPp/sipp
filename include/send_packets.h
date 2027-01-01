@@ -116,6 +116,8 @@ typedef struct {
 
     /* non-zero if the *pcap is freed when done playing or aborted */
     int free_pcap_when_done;
+    /* -pcap_call_ssrc: what its SSRCs change with, 0 to send them as captured */
+    uint32_t ssrc_change;
     uint16_t last_seq_no;
 
     /* the play in progress: the next packet to send (NULL before the

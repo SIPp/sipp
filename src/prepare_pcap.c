@@ -82,6 +82,70 @@ uint16_t checksum_carry(int s)
     return (~(s_c + (s_c >> 16)) & 0xffff);
 }
 
+/* RTP version 2 with its header, or RTCP with a sender's SSRC */
+static int is_rtp(const uint8_t *payload, size_t len)
+{
+    return len >= 12 && payload[0] >> 6 == 2;
+}
+
+/* RTCP by its packet type, on the port of RTP too (RFC 5761 4) */
+static int is_rtcp(const uint8_t *payload, size_t len)
+{
+    return len >= 8 && payload[0] >> 6 == 2 && payload[1] >= 192 && payload[1] <= 223;
+}
+
+uint32_t pcap_ssrc_change(const pcap_pkts *pkts, uint32_t ssrc)
+{
+    const pcap_pkt *pkt;
+
+    for (pkt = pkts->pkts; pkt < pkts->max; pkt++) {
+        const uint8_t *payload = pkt->data + sizeof(struct udphdr);
+        const size_t len = pkt->pktlen > sizeof(struct udphdr) ? pkt->pktlen - sizeof(struct udphdr) : 0;
+        if (is_rtp(payload, len) && !is_rtcp(payload, len)) {
+            uint32_t captured;
+            memcpy(&captured, payload + 8, sizeof(captured));
+            return ntohl(captured) ^ ssrc;
+        }
+    }
+    return 0;
+}
+
+static int change_ssrc(uint8_t *at, uint32_t change)
+{
+    uint16_t words[2];
+    uint32_t ssrc;
+    int sum;
+
+    memcpy(words, at, sizeof(words));
+    sum = (0xffff - words[0]) + (0xffff - words[1]);
+    memcpy(&ssrc, at, sizeof(ssrc));
+    ssrc ^= htonl(change);
+    memcpy(at, &ssrc, sizeof(ssrc));
+    memcpy(words, at, sizeof(words));
+    return sum + words[0] + words[1];
+}
+
+int pcap_change_ssrc(uint8_t *payload, size_t len, uint32_t change)
+{
+    int sum = 0;
+
+    if (is_rtcp(payload, len)) {
+        /* each packet of a compound one has its length, in words less one */
+        while (is_rtcp(payload, len)) {
+            const size_t size = 4 * ((size_t)(payload[2] << 8 | payload[3]) + 1);
+            if (size < 8 || size > len) {
+                break;
+            }
+            sum += change_ssrc(payload + 4, change);
+            payload += size;
+            len -= size;
+        }
+    } else if (is_rtp(payload, len)) {
+        sum = change_ssrc(payload + 8, change);
+    }
+    return sum;
+}
+
 char errbuf[PCAP_ERRBUF_SIZE];
 
 /* get octet offset to EtherType block in 802.11 frame

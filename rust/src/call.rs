@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::media::{self, RtpPorts, Stream};
 use crate::mediapool;
 use crate::pcap::{self, PcapMedia, Player};
+use crate::rtpshared;
 use crate::scenario::StreamSource;
 use crate::srtp::{self, MediaCrypto};
 use crate::template::CryptoWhat;
@@ -64,6 +65,8 @@ pub struct Config {
     pub client: bool,
     /// The first call's audio SSRC: 0xCA110000, or random (-random_base_ssrc).
     pub ssrc_base: u32,
+    /// -pcap_call_ssrc: the audio and video plays have the call's SSRCs.
+    pub pcap_call_ssrc: bool,
     /// -audiotolerance, -videotolerance: the share of failed echoes that
     /// fails a pattern check.
     pub audio_tolerance: f64,
@@ -424,7 +427,7 @@ pub struct Call {
     debug: Option<Box<String>>,
     /// -tdmmap: the call's circuit (from 1) and its [tdmmap] name.
     circuit: usize,
-    circuit_name: Option<String>,
+    circuit_name: Option<Box<str>>,
     pub sc: Sc,
     /// The -users user making the call, 0 for none.
     pub user_id: u32,
@@ -545,6 +548,8 @@ pub struct Call {
     pending_echo: Vec<mediapool::Cmd>,
     /// -srtpcheck_debug's srtpctxdebugfile, the call's own.
     pub srtpctx: Option<Box<media::srtpctx_debug::File>>,
+    /// -rtp_shared_port: its audio and video on the port of all calls.
+    shared: Option<Box<[SharedMedia; 2]>>,
 }
 
 /// A line of the call's srtpctxdebugfile, formatted only if it has one.
@@ -603,6 +608,14 @@ enum SdpState {
     OfferSent,
     OfferReceived,
     Completed,
+}
+
+/// -rtp_shared_port: the SSRCs the peer's SDP gives a call's audio or
+/// video, and its place on the port.
+#[derive(Default)]
+struct SharedMedia {
+    remote_ssrcs: Vec<u32>,
+    place: Option<rtpshared::Place>,
 }
 
 /// One media type's RTP: its port (its socket and what plays on it are in
@@ -934,6 +947,7 @@ impl Call {
             stream_task: None,
             pending_echo: Vec::new(),
             srtpctx: None,
+            shared: None,
         }
     }
 
@@ -953,11 +967,13 @@ impl Call {
     /// The call's audio (or video) RTP port, bound on first use: its
     /// socket goes to the call's playback thread.
     fn media_port(&mut self, env: &mut Env, video: bool) -> u16 {
-        if self.media[video as usize].port == 0 {
+        if self.media[video as usize].port == 0 && env.rtp_ports.shared {
+            self.shared_port(env, video);
+        } else if self.media[video as usize].port == 0 {
             match env.rtp_ports.bind(env.cfg.media_ip) {
                 Ok((rtp, rtcp)) => {
                     self.media[video as usize].port = rtp.local_addr().map_or(0, |a| a.port());
-                    self.media_cmd(mediapool::Cmd::Sockets { video, rtp, rtcp });
+                    self.media_cmd(mediapool::Cmd::Sockets { video, rtp: rtp.into(), rtcp, shared: None });
                 }
                 Err(e) => env.log.warning(&e),
             }
@@ -965,17 +981,46 @@ impl Call {
         self.media[video as usize].port
     }
 
+    /// -rtp_shared_port: the call's audio or video on the port of all
+    /// calls', whose packets the peer's SDP, if it came, tells apart.
+    fn shared_port(&mut self, env: &mut Env, video: bool) {
+        let task = self.media_task();
+        let (arrived, id) = (task.arrived(), task.id());
+        let ssrc = Call::ssrc(env.cfg, self.number, video);
+        match rtpshared::Place::new(env.cfg.media_ip, env.rtp_ports.range(), video, arrived, id, ssrc) {
+            Ok(place) => {
+                self.media[video as usize].port = place.port;
+                let (rtp, shared) = (place.sock.clone(), Some(place.queue.clone()));
+                self.shared.get_or_insert_default()[video as usize].place = Some(place);
+                self.place_remote(video);
+                self.media_cmd(mediapool::Cmd::Sockets { video, rtp, rtcp: None, shared });
+            }
+            Err(e) => env.log.warning(&e),
+        }
+    }
+
+    /// Has the shared port, if the call's audio or video is on it, know
+    /// where that comes from.
+    fn place_remote(&self, video: bool) {
+        if let Some(SharedMedia { remote_ssrcs, place: Some(place) }) = self.shared.as_ref().map(|s| &s[video as usize]) {
+            place.set_remote(self.media[video as usize].remote, remote_ssrcs.clone());
+        }
+    }
+
     /// rtpstream_start_task(): the call joins a playback thread, if it
     /// hasn't, which gets the command.
     fn media_cmd(&mut self, cmd: mediapool::Cmd) {
-        let task = self.stream_task.get_or_insert_with(|| {
+        self.media_task().send(cmd);
+    }
+
+    fn media_task(&mut self) -> &mediapool::Task {
+        self.stream_task.get_or_insert_with(|| {
             let task = mediapool::Task::start();
             for c in self.pending_echo.drain(..) {
                 task.send(c);
             }
             task
-        });
-        task.send(cmd);
+        })
     }
 
     /// A command for the call's playback thread, if it has one.
@@ -1042,6 +1087,12 @@ impl Call {
                 env.control.fatal = Some(e);
                 return;
             }
+        };
+        let player = match kind {
+            PcapMedia::Audio | PcapMedia::Video if env.cfg.pcap_call_ssrc => {
+                player.with_ssrc(Self::ssrc(env.cfg, self.number, kind == PcapMedia::Video))
+            }
+            _ => player,
         };
         // No address for it yet, or none of the media's IP version: SIPp
         // plays to nowhere, without a word.
@@ -1180,7 +1231,15 @@ impl Call {
             }
             // Where the peer's audio and video go, for the log.
             let mut remotes = [None, None];
-            if has_media {
+            // A shared port needs to know where the media comes from, even
+            // when none is sent.
+            let shared = env.rtp_ports.shared;
+            if shared {
+                for (m, kind) in self.shared.get_or_insert_default().iter_mut().zip(["audio", "video"]) {
+                    m.remote_ssrcs = media::sdp::stream_ssrcs(raw, kind);
+                }
+            }
+            if has_media || shared {
                 // extract_rtp_remote_addr(): each stream to the c= line of
                 // its own media section, else the session one. One that
                 // has none is the peer's mistake: no such media.
@@ -1213,6 +1272,7 @@ impl Call {
                         if addr.is_some() {
                             m.remote = addr;
                         }
+                        self.place_remote(video);
                         // A stream goes on to the new address, or holds.
                         self.media_update(mediapool::Cmd::Remote { video, addr });
                     }
@@ -1344,6 +1404,7 @@ impl Call {
             media_port: env.cfg.media_port,
             rtp_port: self.media[0].port,
             rtp_video_port: self.media[1].port,
+            rtp_ssrcs: [false, true].map(|video| Call::ssrc(env.cfg, self.number, video)),
             crypto: Some([self.media[0].crypto(), self.media[1].crypto()]),
             ipv6: env.cfg.local_ip.starts_with('['),
             transport: env.net.transport.name(),
@@ -1591,7 +1652,7 @@ impl Call {
 
     pub fn set_circuit(&mut self, n: usize, name: String) {
         self.circuit = n;
-        self.circuit_name = Some(name);
+        self.circuit_name = Some(name.into());
     }
 
     pub fn circuit(&self) -> usize {
@@ -3651,6 +3712,7 @@ mod tests {
                     rfc3339: false,
                     client,
                     ssrc_base: 0xCA11_0000,
+                    pcap_call_ssrc: false,
                     rtcheck_loose: false,
                     audio_tolerance: 1.0,
                     video_tolerance: 1.0,
