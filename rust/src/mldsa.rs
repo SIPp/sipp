@@ -74,7 +74,7 @@ impl KeyProvider for Keys {
 }
 
 /// A DER tag, its content and what follows it.
-fn tlv(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub fn tlv(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, der) = der.split_first()?;
     let (&len, der) = der.split_first()?;
     let (len, der) = match len {

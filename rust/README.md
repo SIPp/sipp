@@ -116,7 +116,9 @@ else the crate's. `[sipp_version]` drops the `v`, as C does.
   which a client presents too, or goes without, warning, when neither is
   given and neither default file is there. As in SIPp, only
   `-tls_ca` has the peer's chain checked (not its name), a server then
-  wanting the client's certificate; `-tls_crl` adds revocation,
+  wanting the client's certificate; X.509 version 1 certificates work too,
+  but a peer's is not checked against a CA that signed it, and fails with
+  `-tls_ca` unless that file holds it itself; `-tls_crl` adds revocation,
   `-tls_version` 1.2 or 1.3 pins the version (1.0 and 1.1 with the
   `legacy-tls` build, below), `-tls_handshake_timeout`
   bounds a handshake (a server drops only that peer), and `SSLKEYLOGFILE` logs
